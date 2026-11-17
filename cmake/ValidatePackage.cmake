@@ -57,20 +57,26 @@ message(STATUS "configuring the downstream consumer against ${prefix}")
 # The consumer must be built with the same toolchain as the library it links, so the toolchain of
 # the validated build is passed through explicitly.
 set(toolchain_arguments "")
+# A single-configuration build is validated in its own configuration: an MSVC Debug library does
+# not link into a Release consumer, because the two use different runtime libraries.
+set(consumer_build_type "Release")
+if(DEFINED GPF_CONFIG AND NOT GPF_CONFIG STREQUAL "")
+  set(consumer_build_type "${GPF_CONFIG}")
+endif()
 if(DEFINED GPF_GENERATOR AND NOT GPF_GENERATOR STREQUAL "")
   list(APPEND toolchain_arguments -G "${GPF_GENERATOR}")
 endif()
 if(DEFINED GPF_CXX_COMPILER AND NOT GPF_CXX_COMPILER STREQUAL "")
   list(APPEND toolchain_arguments "-DCMAKE_CXX_COMPILER=${GPF_CXX_COMPILER}")
 endif()
-if(DEFINED GPF_CXX_COMPILER_ID AND GPF_CXX_COMPILER_ID STREQUAL "MSVC")
+if(DEFINED GPF_CXX_COMPILER_ID AND GPF_CXX_COMPILER_ID STREQUAL "MSVC" AND GPF_GENERATOR MATCHES "Visual Studio")
   list(APPEND toolchain_arguments -A x64)
 endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}"
           -S "${GPF_SOURCE_DIR}/examples/downstream-consumer"
           -B "${consumer_build}"
-          -DCMAKE_BUILD_TYPE=Release
+          "-DCMAKE_BUILD_TYPE=${consumer_build_type}"
           ${toolchain_arguments}
           "-DCMAKE_PREFIX_PATH=${prefix}"
   RESULT_VARIABLE configure_result

@@ -632,3 +632,99 @@ GPF_TEST(store, records_survive_a_clean_close_from_another_process) {
   CHECK_EQ(store->recovery().records_replayed, std::uint64_t{3});
   CHECK_EQ(store->identity().id.to_string(), options.identity.id.to_string());
 }
+
+GPF_TEST(store, log_never_outgrows_the_bound_it_is_read_under) {
+  TempStoreDirectory directory("log-bound");
+  StoreOpenOptions options = make_options(directory.path(), 9101);
+  options.max_log_bytes = 4096;
+  const std::string payload = "{\"filler\":\"" + std::string(64, 'x') + "\"}";
+
+  std::uint64_t appended = 0;
+  bool refused = false;
+  {
+    auto store = DurableStore::open(options);
+    REQUIRE(store.ok());
+    for (int index = 0; index < 400 && !refused; ++index) {
+      const Status status =
+          store->append(StoreRecordKind::SiteDescriptor, payload, options.identity.created_at);
+      if (status.ok()) {
+        ++appended;
+      } else {
+        CHECK(status.error.code == ErrorCode::TooLarge);
+        refused = true;
+      }
+    }
+    // The log is read whole under max_log_bytes when the store is opened, so the store
+    // says the log is full before it writes one it could not open again.
+    CHECK(refused);
+    CHECK(appended > 0);
+    REQUIRE(store->close().ok());
+  }
+  {
+    auto reopened = DurableStore::open(options);
+    REQUIRE(reopened.ok());
+    CHECK_EQ(reopened->recovery().records_replayed, appended);
+
+    // A compaction starts a new log, and appending continues.
+    REQUIRE(reopened->compact("{\"covered\":true}", options.identity.created_at).ok());
+    REQUIRE(reopened->append(StoreRecordKind::SiteDescriptor, payload, options.identity.created_at).ok());
+    REQUIRE(reopened->close().ok());
+  }
+  auto last = DurableStore::open(options);
+  REQUIRE(last.ok());
+  CHECK_EQ(last->recovery().records_replayed, std::uint64_t{1});
+}
+
+GPF_TEST(store, a_snapshot_the_store_publishes_is_one_it_can_load) {
+  TempStoreDirectory directory("snapshot-bound");
+  const StoreOpenOptions options = make_options(directory.path(), 9102);
+  {
+    auto store = DurableStore::open(options);
+    REQUIRE(store.ok());
+    REQUIRE(store->append(StoreRecordKind::SiteDescriptor, "{\"record\":1}", options.identity.created_at).ok());
+
+    // The snapshot file carries the payload as one JSON string, and a string is read
+    // back under the JSON string bound. Publishing a longer payload would replace the
+    // log with a snapshot the store could never load.
+    const std::string too_long(limits::kMaxJsonStringBytes + 1, 'a');
+    const Status refused = store->compact(too_long, options.identity.created_at);
+    CHECK(!refused.ok());
+    if (!refused.ok()) CHECK(refused.error.code == ErrorCode::TooLarge);
+    REQUIRE(store->close().ok());
+  }
+  {
+    auto reopened = DurableStore::open(options);
+    REQUIRE(reopened.ok());
+    CHECK_EQ(reopened->recovery().records_replayed, std::uint64_t{1});
+
+    // A payload at the bound is published and loaded again.
+    const std::string at_bound(limits::kMaxJsonStringBytes, 'a');
+    REQUIRE(reopened->compact(at_bound, options.identity.created_at).ok());
+    REQUIRE(reopened->close().ok());
+  }
+  auto last = DurableStore::open(options);
+  REQUIRE(last.ok());
+  CHECK_EQ(last->recovery().records_replayed, std::uint64_t{0});
+}
+
+GPF_TEST(store, records_after_a_compaction_are_those_written_after_it) {
+  TempStoreDirectory directory("records-after-compaction");
+  const StoreOpenOptions options = make_options(directory.path(), 9103);
+  const std::string descriptor = "{\"store_id\":\"" + options.identity.id.to_string() + "\"}";
+  auto store = DurableStore::open(options);
+  REQUIRE(store.ok());
+  REQUIRE(store->append(StoreRecordKind::SiteDescriptor, descriptor, options.identity.created_at).ok());
+  REQUIRE(store->append(StoreRecordKind::SiteDescriptor, descriptor, options.identity.created_at).ok());
+  REQUIRE(store->compact("{\"covered\":2}", options.identity.created_at).ok());
+  REQUIRE(store->append(StoreRecordKind::SiteDescriptor, descriptor, options.identity.created_at).ok());
+
+  // The snapshot covers the first two records. What the store hands back is what the
+  // log holds after it, the same answer a reopened store gives.
+  const std::vector<StoreRecord> live = store->records();
+  CHECK_EQ(live.size(), std::size_t{1});
+  REQUIRE(store->close().ok());
+
+  auto reopened = DurableStore::open(options);
+  REQUIRE(reopened.ok());
+  CHECK_EQ(reopened->records().size(), std::size_t{1});
+}

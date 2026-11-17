@@ -158,6 +158,10 @@ class DurableStore {
   Timestamp manifest_updated_at_{};
   std::vector<StoreRecord> records_;
   std::string snapshot_payload_;
+  // What the active log holds, measured against the bounds it is read back under.
+  std::uint64_t max_log_bytes_{limits::kMaxWalBytes};
+  std::uint64_t log_bytes_{0};
+  std::uint64_t log_records_{0};
   bool open_{false};
   bool writable_{true};
   Status load_failure_{};

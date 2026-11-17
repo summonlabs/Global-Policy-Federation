@@ -187,6 +187,9 @@ DurableStore& DurableStore::operator=(DurableStore&& other) noexcept {
   manifest_updated_at_ = other.manifest_updated_at_;
   records_ = std::move(other.records_);
   snapshot_payload_ = std::move(other.snapshot_payload_);
+  max_log_bytes_ = other.max_log_bytes_;
+  log_bytes_ = other.log_bytes_;
+  log_records_ = other.log_records_;
   open_ = other.open_;
   writable_ = other.writable_;
   load_failure_ = other.load_failure_;
@@ -330,6 +333,9 @@ Status DurableStore::load_snapshot(std::string& snapshot_payload) {
   return Status::success();
 }
 
+// The most records one log may hold: replay refuses a log with more.
+constexpr std::uint64_t kMaxLogRecords = static_cast<std::uint64_t>(limits::kMaxReceiptsPerSite) * 4;
+
 void DurableStore::walk_log(const std::string& bytes) {
   report_.log_bytes = bytes.size();
   // A log always continues the active snapshot: sequence snapshot_sequence + 1, then contiguous.
@@ -395,7 +401,7 @@ void DurableStore::walk_log(const std::string& bytes) {
     records_.push_back(std::move(record));
     ++report_.records_replayed;
     offset += kFrameHeaderSize + view.payload_length;
-    if (report_.records_replayed > limits::kMaxReceiptsPerSite * 4) {
+    if (report_.records_replayed > kMaxLogRecords) {
       report_.outcome = RecoveryOutcome::InteriorCorruption;
       report_.writable = false;
       report_.detail = "log contains more records than this boundary will replay";
@@ -411,6 +417,7 @@ void DurableStore::walk_log(const std::string& bytes) {
 Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
   DurableStore store;
   store.directory_ = options.directory;
+  store.max_log_bytes_ = options.max_log_bytes;
   auto directory_status = platform::ensure_directory(options.directory);
   if (!directory_status.ok()) return Result<DurableStore>::failure(directory_status.error);
   if (!platform::is_within_directory(options.directory, options.directory)) {
@@ -479,6 +486,8 @@ Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
                                     " trailing bytes and truncated the log to " +
                                     std::to_string(keep) + " bytes");
     }
+    store.log_bytes_ = static_cast<std::uint64_t>(log->size()) - store.report_.bytes_discarded;
+    store.log_records_ = store.report_.records_replayed;
     if (store.report_.outcome == RecoveryOutcome::InteriorCorruption) {
       store.writable_ = false;
       store.report_.notes.push_back(
@@ -567,8 +576,21 @@ Status DurableStore::append_locked(Epoch writer_epoch, StoreRecordKind kind,
   put_u64(frame, static_cast<std::uint64_t>(at.ms));
   frame.append(payload);
 
+  // Opening reads the whole log under max_log_bytes and refuses a larger one, and
+  // replay declares a log with more than kMaxLogRecords records corrupt and opens the
+  // store read-only. Appending looked at neither bound, so a store that was not
+  // compacted in time wrote a log it could not open, or could never write to, again.
+  if (log_bytes_ + frame.size() > max_log_bytes_ || log_records_ >= kMaxLogRecords) {
+    return Status::failure(ErrorCode::TooLarge,
+                           "the write-ahead log is full; compact the store before appending",
+                           std::to_string(log_bytes_) + " bytes, " + std::to_string(log_records_) +
+                               " records");
+  }
+
   const Status status = platform::append_file_durable(directory_ / wal_name_, frame);
   if (!status.ok()) return status;
+  log_bytes_ += frame.size();
+  ++log_records_;
 
   StoreRecord record;
   record.kind = kind;
@@ -594,7 +616,12 @@ Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
     return Status::failure(ErrorCode::InteriorCorruption,
                            "refusing to compact a store with interior corruption", report_.detail);
   }
-  if (snapshot_payload.size() > limits::kMaxWireMessageBytes) {
+  // The snapshot file carries the payload as one JSON string, and it is read back
+  // under the JSON string bound, which is the smaller of the two. A payload between the
+  // bounds was published, the log it replaced was removed, and the store could not be
+  // opened again.
+  if (snapshot_payload.size() > limits::kMaxWireMessageBytes ||
+      snapshot_payload.size() > limits::kMaxJsonStringBytes) {
     return Status::failure(ErrorCode::TooLarge, "snapshot payload exceeds the limit",
                            std::to_string(snapshot_payload.size()));
   }
@@ -628,6 +655,11 @@ Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
   wal_name_ = new_wal;
   snapshot_name_ = new_snapshot;
   snapshot_payload_ = snapshot_payload;
+  // The new log is empty. The records the snapshot covers are no longer what the log
+  // holds: a reopened store does not hand them back, and neither does this one.
+  records_.clear();
+  log_bytes_ = 0;
+  log_records_ = 0;
   report_.notes.push_back("compacted state through sequence " + std::to_string(covered_sequence));
 
   // Superseded files are removed only after the manifest that replaces them is durable.
