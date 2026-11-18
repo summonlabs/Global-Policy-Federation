@@ -287,6 +287,10 @@ class FederationRuntime {
   FederationStatus status_{};
   // Read by the serve and session paths without the state lock, so it is atomic by construction.
   std::atomic<bool> stopping_{false};
+  // The session serve_once() is serving, so that stop() can end a read that is waiting on a peer
+  // which stays silent. Set and cleared under session_mutex_, never under the state lock.
+  std::mutex session_mutex_;
+  net::Socket* active_session_{nullptr};
 };
 
 }  // namespace gpf

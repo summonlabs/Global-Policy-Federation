@@ -1359,7 +1359,18 @@ Status FederationRuntime::serve_once(Timestamp now) {
     return Status::failure(accepted.error);
   }
   net::Socket session = std::move(*accepted.value);
+  {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    if (stopping_) {
+      return Status::failure(ErrorCode::Cancelled, "federation is stopping");
+    }
+    active_session_ = &session;
+  }
   const Status status = handle_session(session, now);
+  {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    active_session_ = nullptr;
+  }
   session.close();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1376,6 +1387,10 @@ void FederationRuntime::stop() {
   }
   // Closing the listener is what unblocks a pending accept; no clock or watchdog is involved.
   if (listener_ != nullptr) listener_->close();
+  // A session in progress is ended the same way: its read may be waiting on a peer that stays
+  // connected and silent, and serve_once() would not return until that peer spoke or left.
+  std::lock_guard<std::mutex> lock(session_mutex_);
+  if (active_session_ != nullptr) (void)active_session_->shutdown_both();
 }
 
 Status FederationRuntime::shutdown() {

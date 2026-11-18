@@ -135,7 +135,11 @@ void Socket::close() {
 Status Socket::shutdown_both() {
   if (handle_ == -1) return Status::success();
 #if defined(_WIN32)
-  if (::shutdown(static_cast<NativeHandle>(handle_), SD_BOTH) != 0) {
+  const int outcome = ::shutdown(static_cast<NativeHandle>(handle_), SD_BOTH);
+  // shutdown() only fails the calls that follow it. A receive that another thread has already
+  // blocked on this socket is ended by cancelling it.
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(static_cast<NativeHandle>(handle_)), nullptr);
+  if (outcome != 0) {
     return socket_error("cannot shut down the connection");
   }
 #else

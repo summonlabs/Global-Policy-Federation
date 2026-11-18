@@ -5,6 +5,8 @@
 #include "test_support.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -539,6 +541,51 @@ GPF_TEST(runtime, unauthorized_bundle_is_refused_with_a_durable_receipt) {
   CHECK(!second);
   CHECK_EQ(reason, std::string(reasons::kAuthorityDenied));
   CHECK_EQ((*site)->state().receipts.size(), receipts_after_first);
+}
+
+// Regression: stop() has to end a session in progress, not only a pending accept. The site here
+// is connected and has nothing to say, so the session's read waits on it.
+GPF_TEST(runtime, stop_ends_a_session_whose_peer_is_silent) {
+  TempDirectory directory("runtime-stop-session");
+  auto plan = generate_scenario(4242, 1, 1);
+  REQUIRE(plan.ok());
+  const Timestamp now{platform::system_now_millis()};
+  auto federation = open_coordinator(*plan, directory, "s", now);
+  REQUIRE(federation.ok());
+  std::string reason;
+  for (const PolicyBundle& bundle : plan->bundles) {
+    PolicyBundle prepared = bundle;
+    REQUIRE((*federation)->publish_bundle(std::move(prepared), now, &reason).ok());
+  }
+  auto site = SiteRuntime::open(site_config(*plan, plan->sites[0], directory, "s"));
+  REQUIRE(site.ok());
+  (*site)->set_membership(plan->membership);
+  SiteCapabilitySnapshot declaration;
+  declaration.catalog_generation = plan->catalog.generation;
+  declaration.capabilities = plan->catalog.capabilities;
+  REQUIRE((*site)->set_capabilities(declaration).ok());
+
+  std::promise<void> finished;
+  std::future<void> done = finished.get_future();
+  std::thread server([&] {
+    (void)(*federation)->serve_once(Timestamp{platform::system_now_millis()});
+    finished.set_value();
+  });
+  // A completed sync proves the session is being served. After it the site has nothing more to
+  // say, and the session waits for its next frame.
+  std::size_t accepted = 0;
+  std::size_t rejected = 0;
+  const bool synced =
+      (*site)->connect("127.0.0.1", (*federation)->port()).ok() &&
+      (*site)->sync_once(Timestamp{platform::system_now_millis()}, &accepted, &rejected).ok();
+
+  (*federation)->stop();
+  const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  // Disconnecting the site releases a serve_once() that is still waiting on it.
+  (*site)->disconnect("test complete");
+  server.join();
+  CHECK(synced);
+  CHECK(returned);
 }
 
 GPF_TEST(runtime, partition_keeps_local_work_alive_and_reports_it) {
