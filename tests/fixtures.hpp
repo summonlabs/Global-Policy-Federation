@@ -6,6 +6,12 @@
 #include "gpf/effective.hpp"
 #include "gpf/policy.hpp"
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -263,14 +269,22 @@ inline SiteCapabilitySnapshot make_snapshot(
 }
 
 
-// A private temporary directory that removes itself, so no scratch state survives a test run.
+// A private temporary directory that removes itself, so no scratch state survives a test run. The
+// process number keeps suites apart that run at the same time.
 class TempDirectory {
  public:
+  static long long process_number() {
+#if defined(_WIN32)
+    return static_cast<long long>(::_getpid());
+#else
+    return static_cast<long long>(::getpid());
+#endif
+  }
   explicit TempDirectory(const std::string& label) {
     static int counter = 0;
     ++counter;
     path_ = std::filesystem::temp_directory_path() /
-            ("gpf-test-" + label + "-" + std::to_string(counter));
+            ("gpf-test-" + label + "-" + std::to_string(process_number()) + "-" + std::to_string(counter));
     std::error_code error;
     std::filesystem::remove_all(path_, error);
     std::filesystem::create_directories(path_, error);

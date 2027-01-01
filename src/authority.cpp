@@ -1,7 +1,12 @@
 #include "gpf/authority.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <map>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace gpf {
 namespace {
@@ -34,6 +39,19 @@ int outcome_priority(AuthorityOutcome outcome) {
     case AuthorityOutcome::NoGrant: return 0;
   }
   return 0;
+}
+
+// Epochs and sequences are written as signed 64-bit JSON integers. A larger value could be recorded
+// but never read again.
+constexpr std::uint64_t kMaxRecordedCounter = static_cast<std::uint64_t>(INT64_MAX);
+
+// A caller may leave the authority epoch of a grant open (zero): the ledger fills in the epoch in
+// force. The same grant applied again is therefore compared under the epoch it was stored with.
+bool is_same_grant(const AuthorityGrant& stored, const AuthorityGrant& offered) {
+  AuthorityGrant candidate = offered;
+  if (candidate.authority_epoch.is_nil()) candidate.authority_epoch = stored.authority_epoch;
+  auto computed = compute_grant_digest(candidate);
+  return computed.ok() && *computed == stored.digest;
 }
 
 }  // namespace
@@ -132,6 +150,9 @@ Status validate_grant(const AuthorityGrant& grant) {
   if (!is_valid_utf8(grant.justification) || grant.justification.size() > limits::kMaxRationaleLength) {
     return invalid("grant justification is invalid or too long", grant.id.to_string());
   }
+  if (grant.authority_epoch.value > kMaxRecordedCounter) {
+    return invalid("grant authority epoch is outside the recordable range", grant.id.to_string());
+  }
   return Status::success();
 }
 
@@ -202,6 +223,9 @@ Status validate_revocation(const RevocationRecord& record) {
   }
   if (record.effective_at.ms < record.issued_at.ms) {
     return invalid("revocation takes effect before it was issued");
+  }
+  if (record.sequence.value > kMaxRecordedCounter || record.authority_epoch.value > kMaxRecordedCounter) {
+    return invalid("revocation sequence or epoch is outside the recordable range", record.id.to_string());
   }
   return Status::success();
 }
@@ -285,15 +309,20 @@ Status AuthorityLedger::add_root_grant(const AuthorityGrant& grant, Timestamp no
   if (grant.action != AuthorityAction::Delegate) {
     return invalid("root grant must carry the delegate action");
   }
+  if (!federation_.is_nil() && grant.federation != federation_) {
+    return invalid("root grant belongs to another federation", grant.federation.to_string());
+  }
+  if (const AuthorityGrant* known = find_grant(grant.id)) {
+    // Applying the same plan again is idempotent, also after the epoch moved on: the known grant
+    // stays what it is. Re-establishing a fenced root takes a grant with an identity of its own.
+    if (is_same_grant(*known, grant)) return Status::success();
+    return Status::failure(ErrorCode::AlreadyExists, "grant identity already exists",
+                           grant.id.to_string());
+  }
   if (!root_grant_.is_nil()) {
     const AuthorityGrant* existing = find_grant(root_grant_);
     const bool existing_is_current = existing != nullptr && existing->authority_epoch == epoch_;
     if (existing_is_current) {
-      // Applying the same plan again is idempotent: the identical root grant is already in force.
-      if (existing->id == grant.id) {
-        auto computed = compute_grant_digest(grant);
-        if (computed && *computed == existing->digest) return Status::success();
-      }
       return Status::failure(ErrorCode::AlreadyExists,
                              "federation root grant already exists for the current authority epoch",
                              root_grant_.to_string());
@@ -306,6 +335,9 @@ Status AuthorityLedger::add_root_grant(const AuthorityGrant& grant, Timestamp no
     return Status::failure(ErrorCode::Unauthorized,
                            "root grant must be issued by the configured federation root member",
                            grant.grantor.to_string());
+  }
+  if (grants_.size() >= limits::kMaxGrantsPerFederation) {
+    return Status::failure(ErrorCode::TooLarge, "federation holds too many grants");
   }
   if (now.ms < grant.not_before.ms) return invalid("root grant is not yet valid");
   if (grant.not_after.ms != 0 && now.ms >= grant.not_after.ms) return invalid("root grant is already expired");
@@ -338,13 +370,19 @@ Status AuthorityLedger::add_grant(const AuthorityGrant& grant, Timestamp now,
     return invalid("use add_root_grant to bootstrap the federation root grant",
                    grant.id.to_string());
   }
+  if (!federation_.is_nil() && grant.federation != federation_) {
+    return invalid("grant belongs to another federation", grant.federation.to_string());
+  }
   if (const AuthorityGrant* existing = find_grant(grant.id)) {
     // Idempotent re-application of the same delegation; a different grant under the same identity
     // is a conflict rather than a replacement.
-    auto computed = compute_grant_digest(grant);
-    if (computed && *computed == existing->digest) return Status::success();
+    if (is_same_grant(*existing, grant)) return Status::success();
     return Status::failure(ErrorCode::AlreadyExists, "grant identity already exists",
                            grant.id.to_string());
+  }
+  // The same bound the readers of a plan and of a sync response apply.
+  if (grants_.size() >= limits::kMaxGrantsPerFederation) {
+    return Status::failure(ErrorCode::TooLarge, "federation holds too many grants");
   }
   const AuthorityGrant* parent = find_grant(grant.parent);
   if (parent == nullptr) {
@@ -421,6 +459,17 @@ Status AuthorityLedger::add_revocation(const RevocationRecord& record, Timestamp
     return Status::failure(ErrorCode::Reordered, "revocation sequence is not increasing",
                            std::to_string(record.sequence.value));
   }
+  // A journal keeps one revocation per identity: a second one under the same identity would be in
+  // force now and gone after a restart.
+  for (const RevocationRecord& existing : revocations_) {
+    if (existing.id == record.id) {
+      return Status::failure(ErrorCode::AlreadyExists, "revocation identity already exists",
+                             record.id.to_string());
+    }
+  }
+  if (revocations_.size() >= limits::kMaxRevocations) {
+    return Status::failure(ErrorCode::TooLarge, "federation holds too many revocations");
+  }
   // Authority for the revocation itself.
   if (record.authority.is_nil()) {
     if (record.actor_member != root_member_) {
@@ -429,7 +478,7 @@ Status AuthorityLedger::add_revocation(const RevocationRecord& record, Timestamp
                              record.actor_member.to_string());
     }
   } else {
-    auto chain = verify_chain(record.authority, now);
+    auto chain = verify_chain(record.authority, now, membership);
     if (!chain.granted()) {
       return Status::failure(ErrorCode::Unauthorized, "revocation authority is not valid",
                              std::string(authority_outcome_name(chain.outcome)));
@@ -448,9 +497,23 @@ Status AuthorityLedger::add_revocation(const RevocationRecord& record, Timestamp
       GrantId target;
       target.value = record.target_id;
       const AuthorityGrant* target_grant = find_grant(target);
-      if (target_grant != nullptr &&
-          !scope_contains_scope(authority->scope, target_grant->scope, membership)) {
+      if (target_grant == nullptr) {
+        // A delegated right to revoke ends at its scope, and the scope of an unknown grant cannot
+        // be established. Only the root member may revoke ahead of the grant.
+        return Status::failure(ErrorCode::NotFound, "revocation target grant is unknown",
+                               target.to_string());
+      }
+      if (!scope_contains_scope(authority->scope, target_grant->scope, membership)) {
         return Status::failure(ErrorCode::Forbidden, "revocation authority does not cover the target scope",
+                               target.to_string());
+      }
+      bool domains_covered = authority->conflict_domains.empty() || !target_grant->conflict_domains.empty();
+      for (const std::string& domain : target_grant->conflict_domains) {
+        if (!authority->covers_domain(domain)) domains_covered = false;
+      }
+      if (!domains_covered) {
+        return Status::failure(ErrorCode::Forbidden,
+                               "revocation authority does not cover the target conflict domains",
                                target.to_string());
       }
     }
@@ -538,10 +601,26 @@ AuthorityDecision AuthorityLedger::verify_chain(GrantId id, Timestamp now,
       decision.grant = current->id;
       return decision;
     }
+    // A restored ledger and the ledger of a site did not pass through add_grant, so the walk checks
+    // the rules of delegation itself.
+    if (!federation_.is_nil() && current->federation != federation_) {
+      decision.outcome = AuthorityOutcome::BrokenChain;
+      decision.detail = "grant belongs to another federation";
+      decision.grant = current->id;
+      return decision;
+    }
     if (current->parent.is_nil()) {
+      const char* broken = nullptr;
       if (current->id != root_grant_) {
+        broken = "grant chain does not reach the federation root grant";
+      } else if (current->action != AuthorityAction::Delegate) {
+        broken = "root grant does not carry the delegate action";
+      } else if (!root_member_.is_nil() && current->grantor != root_member_) {
+        broken = "root grant was not issued by the configured federation root member";
+      }
+      if (broken != nullptr) {
         decision.outcome = AuthorityOutcome::BrokenChain;
-        decision.detail = "grant chain does not reach the federation root grant";
+        decision.detail = broken;
         decision.grant = current->id;
         return decision;
       }
@@ -560,6 +639,12 @@ AuthorityDecision AuthorityLedger::verify_chain(GrantId id, Timestamp now,
     if (parent->action != AuthorityAction::Delegate) {
       decision.outcome = AuthorityOutcome::BrokenChain;
       decision.detail = "parent grant does not permit delegation";
+      decision.grant = current->id;
+      return decision;
+    }
+    if (current->grantor != parent->grantee) {
+      decision.outcome = AuthorityOutcome::BrokenChain;
+      decision.detail = "grant was not issued by the holder of its parent grant";
       decision.grant = current->id;
       return decision;
     }
@@ -622,52 +707,63 @@ AuthorityDecision AuthorityLedger::evaluate(MemberId member, AuthorityAction act
 Status AuthorityLedger::restore(std::vector<AuthorityGrant> grants,
                                 std::vector<RevocationRecord> revocations, Epoch epoch,
                                 Timestamp now) {
-  grants_ = std::move(grants);
-  revocations_.clear();
-  revoked_grants_.clear();
-  revoked_bundles_.clear();
-  revoked_rules_.clear();
-  root_grant_ = GrantId{};
-  last_revocation_sequence_ = SequenceNumber{};
-  epoch_ = epoch;
+  // The persisted state is taken over as a whole or not at all: everything is checked in a ledger
+  // of its own, so that a refused state leaves no grant behind that could still be honored.
+  AuthorityLedger next(federation_);
+  next.root_member_ = root_member_;
+  next.epoch_ = epoch;
+  // Roots by authority epoch: a root that was re-established after the epoch advanced stands beside
+  // the fenced roots before it. Two roots of one epoch are a defect.
+  std::map<Epoch, GrantId> roots;
+  std::map<GrantId, Digest> known_grants;
   // Persisted revocation order is authoritative: it is validated, never re-sorted. Re-sorting
   // would hide a corrupt or replayed trail behind a plausible-looking sequence.
-  for (const AuthorityGrant& grant : grants_) {
+  for (AuthorityGrant& grant : grants) {
     auto status = validate_grant(grant);
     if (!status.ok()) return status;
-    if (!grant.digest.is_zero()) {
-      auto computed = compute_grant_digest(grant);
-      if (!computed) return Status::failure(computed.error);
-      if (*computed != grant.digest) {
-        return Status::failure(ErrorCode::IntegrityFailure, "restored grant digest does not match",
-                               grant.id.to_string());
-      }
+    auto computed = compute_grant_digest(grant);
+    if (!computed) return Status::failure(computed.error);
+    if (!grant.digest.is_zero() && *computed != grant.digest) {
+      return Status::failure(ErrorCode::IntegrityFailure, "restored grant digest does not match",
+                             grant.id.to_string());
     }
-    if (grant.parent.is_nil()) {
-      if (!root_grant_.is_nil()) {
-        return Status::failure(ErrorCode::DuplicateIdentity, "persisted state holds two root grants", {});
-      }
-      root_grant_ = grant.id;
+    grant.digest = *computed;
+    const auto known = known_grants.emplace(grant.id, grant.digest);
+    if (!known.second) {
+      if (known.first->second == grant.digest) continue;
+      return Status::failure(ErrorCode::DuplicateIdentity,
+                             "persisted state holds one grant identity with different content",
+                             grant.id.to_string());
     }
+    if (grant.parent.is_nil() && !roots.emplace(grant.authority_epoch, grant.id).second) {
+      return Status::failure(ErrorCode::DuplicateIdentity, "persisted state holds two root grants", {});
+    }
+    next.index_grant(grant);
   }
-  for (const RevocationRecord& record : revocations) {
+  if (!roots.empty()) next.root_grant_ = roots.rbegin()->second;
+  std::set<RevocationId> known_revocations;
+  for (RevocationRecord& record : revocations) {
     auto status = validate_revocation(record);
     if (!status.ok()) return status;
-    if (!record.digest.is_zero()) {
-      auto computed = compute_revocation_digest(record);
-      if (!computed) return Status::failure(computed.error);
-      if (*computed != record.digest) {
-        return Status::failure(ErrorCode::IntegrityFailure, "restored revocation digest does not match",
-                               record.id.to_string());
-      }
+    auto computed = compute_revocation_digest(record);
+    if (!computed) return Status::failure(computed.error);
+    if (!record.digest.is_zero() && *computed != record.digest) {
+      return Status::failure(ErrorCode::IntegrityFailure, "restored revocation digest does not match",
+                             record.id.to_string());
     }
-    if (!last_revocation_sequence_.is_nil() && record.sequence <= last_revocation_sequence_) {
+    record.digest = *computed;
+    if (!next.last_revocation_sequence_.is_nil() && record.sequence <= next.last_revocation_sequence_) {
       return Status::failure(ErrorCode::Reordered, "persisted revocations are not ordered by sequence",
                              record.id.to_string());
     }
-    index_revocation(record);
+    if (!known_revocations.insert(record.id).second) {
+      return Status::failure(ErrorCode::DuplicateIdentity, "persisted state repeats a revocation identity",
+                             record.id.to_string());
+    }
+    next.index_revocation(record);
   }
   (void)now;
+  *this = std::move(next);
   return Status::success();
 }
 

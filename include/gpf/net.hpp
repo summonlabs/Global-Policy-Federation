@@ -13,7 +13,9 @@
 
 #include "gpf/base.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -56,7 +58,10 @@ class Socket {
   std::string peer_address() const;
 
  private:
-  std::intptr_t handle_{-1};
+  // One thread may shut the connection down while another one reads from it and closes it because of
+  // a bad frame. The lock keeps the shutdown away from a handle that is already given back.
+  std::atomic<std::intptr_t> handle_{-1};
+  std::mutex closing_;
 };
 
 // Addresses this boundary will bind or connect to. Wildcard, loopback, and literal IPv4/IPv6

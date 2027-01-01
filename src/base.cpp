@@ -124,6 +124,11 @@ bool error_code_is_permanent(ErrorCode code) noexcept {
     case ErrorCode::Busy:
     case ErrorCode::NotConnected:
     case ErrorCode::Partitioned:
+    case ErrorCode::NotYetValid:
+    case ErrorCode::IoError:
+    case ErrorCode::DiskFull:
+    case ErrorCode::Cancelled:
+    case ErrorCode::Indeterminate:
       return false;
     default:
       return true;
@@ -242,13 +247,18 @@ bool is_safe_filename_component(std::string_view text) noexcept {
     }
   }
   // Windows device names are reserved in every directory and with any extension.
+  // The superscript digits one to three count as digits there, and blanks before the extension
+  // are ignored.
   static const char* kReserved[] = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3",
                                     "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
                                     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
-                                    "LPT7", "LPT8", "LPT9"};
+                                    "LPT7", "LPT8", "LPT9", "CONIN$", "CONOUT$",
+                                    "COM\xC2\xB9", "COM\xC2\xB2", "COM\xC2\xB3",
+                                    "LPT\xC2\xB9", "LPT\xC2\xB2", "LPT\xC2\xB3"};
   const std::string lowered = to_lower_ascii(text);
   const std::size_t dot = lowered.find('.');
-  const std::string stem = dot == std::string::npos ? lowered : lowered.substr(0, dot);
+  std::string stem = dot == std::string::npos ? lowered : lowered.substr(0, dot);
+  while (!stem.empty() && stem.back() == ' ') stem.pop_back();
   for (const char* reserved : kReserved) {
     if (stem == to_lower_ascii(reserved)) return false;
   }
@@ -386,14 +396,14 @@ Result<Generation> Generation::next() const {
 }
 
 Result<SequenceNumber> SequenceNumber::next() const {
-  if (value == UINT64_MAX) {
+  if (value >= static_cast<std::uint64_t>(INT64_MAX)) {
     return Result<SequenceNumber>::failure(ErrorCode::Overflow, "sequence number exhausted", {});
   }
   return Result<SequenceNumber>::success(SequenceNumber{value + 1});
 }
 
 Result<Epoch> Epoch::next() const {
-  if (value == UINT64_MAX) {
+  if (value >= static_cast<std::uint64_t>(INT64_MAX)) {
     return Result<Epoch>::failure(ErrorCode::Overflow, "authority epoch exhausted", {});
   }
   return Result<Epoch>::success(Epoch{value + 1});
@@ -424,7 +434,9 @@ void civil_from_days(std::int64_t days, int& year, unsigned& month, unsigned& da
 
 std::string Timestamp::to_iso8601() const {
   const std::int64_t days = floor_div(ms, 86400000);
-  const std::int64_t millis_of_day = ms - days * 86400000;
+  // Not ms - days * 86400000: that product leaves the 64-bit range on the first day of it.
+  std::int64_t millis_of_day = ms % 86400000;
+  if (millis_of_day < 0) millis_of_day += 86400000;
   int year = 0;
   unsigned month = 0;
   unsigned day = 0;

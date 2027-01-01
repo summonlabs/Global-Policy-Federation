@@ -133,8 +133,9 @@ Rules of delegation, enforced on every `add_grant`:
   same identity with different content is refused as a conflict.
 
 Revocation is ordered: sequences are strictly increasing, replayed or reordered revocations are
-refused, and revoking an ancestor invalidates every descendant by derivation. Revoking a grant,
-a bundle or a rule is a distinct target kind with distinct downstream meaning. The authority epoch
+refused, and revoking an ancestor invalidates every descendant by derivation. A coordinator that is
+given the identical revocation again, as a restart on the same plan does, treats it as a no-op.
+Revoking a grant, a bundle or a rule is a distinct target kind with distinct downstream meaning. The authority epoch
 is the recovery lever: advancing it fences every grant issued under the old epoch, and the root
 authority can then be re-established deliberately (the old root stays in the ledger as fenced
 history rather than being erased).
@@ -244,6 +245,7 @@ MANIFEST                 identity, epoch, active snapshot, active log, reopen co
 snapshot-<sequence>.gpf  sealed snapshot: format version, store id, sequence, digest, payload
 wal-<sequence>.log       framed records: magic, kind, flags, length, payload CRC32C,
                          epoch, sequence, timestamp, payload
+LOCK                     empty; held while a handle opens, appends or compacts
 ```
 
 The commit protocol for every state change is: validate, append the record, flush it to stable
@@ -365,7 +367,8 @@ process, and neither does the multiprocess test suite.
 
 Exit codes are meaningful: `gpf-site` exits 0 when it synchronized, 2 when the federation was
 unreachable (it kept working on accepted policy), 1 on failure; `gpfctl verify-store` exits 3 when
-a store opened read-only because of interior corruption.
+a store opened read-only because of interior corruption. `verify-store` only reads: it neither
+advances the store epoch nor truncates a torn tail, so it may look at the store of a running site.
 
 A local override is registered with the same executable:
 
@@ -482,7 +485,7 @@ DURABLE because every iteration is flushed to stable storage before it returns.
 | protocol.decode | REAL | 200 | 8036 | 8185 | 10362 | 124.4 |
 | protocol.roundtrip | REAL | 200 | 21636 | 21957 | 25197 | 46.2 |
 | store.append (durable) | DURABLE | 200 | 1255 | 1169 | 1873 | 797 |
-| store.replay | REAL | 20 | 7.7 | 7.6 | 8.6 | 130634 |
+| store.replay | REAL | 20 | 101.5 | 98.4 | 109.5 | 9854 |
 | store.open_recovery | REAL | 20 | 7297 | 7179 | 9114 | 137 |
 
 Reading these honestly:
@@ -495,9 +498,9 @@ Reading these honestly:
   structure only) measured **no improvement** within noise on this workload (22.5 vs 21.6 compiles
   per second). It remains available as a trust decision, and this document does not advertise it as
   a performance feature, because the measurement does not support that claim.
-- A durable append costs about a millisecond because it is flushed before it returns; replay of 201
-  records costs about 8 microseconds in total. Durability is the expensive part, and it is the part
-  that makes a receipt real.
+- A durable append costs about a millisecond because it is flushed before it returns; replaying 201
+  small records into site state costs about 100 microseconds in total. Durability is the expensive
+  part, and it is the part that makes a receipt real.
 
 ## Platform support and limitations
 

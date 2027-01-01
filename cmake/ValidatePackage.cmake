@@ -37,10 +37,12 @@ if(NOT install_result EQUAL 0)
 endif()
 
 # The installed package must be self-describing.
-foreach(expected
-    "include/gpf/policy.hpp"
-    "include/gpf/effective.hpp"
-    "include/gpf/store.hpp")
+# Every public header belongs to the package, not only those the consumer happens to include.
+file(GLOB public_headers RELATIVE "${GPF_SOURCE_DIR}" "${GPF_SOURCE_DIR}/include/gpf/*.hpp")
+if(NOT public_headers)
+  message(FATAL_ERROR "no public headers in ${GPF_SOURCE_DIR}")
+endif()
+foreach(expected ${public_headers})
   if(NOT EXISTS "${prefix}/${expected}")
     message(FATAL_ERROR "installed package is missing ${expected}")
   endif()

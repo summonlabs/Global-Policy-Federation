@@ -171,6 +171,8 @@ class AuthorityLedger {
 
   // Restores the ledger from a persisted snapshot. The caller is responsible for feeding events
   // in their original order; ordering here is enforced by the revocation sequence.
+  // The state is taken over as a whole or not at all: a refused state leaves the ledger unchanged.
+  // Fenced roots of earlier authority epochs are part of it, one root grant per epoch.
   Status restore(std::vector<AuthorityGrant> grants, std::vector<RevocationRecord> revocations,
                  Epoch epoch, Timestamp now);
 

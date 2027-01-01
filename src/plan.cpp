@@ -3,8 +3,12 @@
 #include "gpf/platform.hpp"
 
 #include <algorithm>
+#include <map>
 #include <random>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace gpf {
 namespace {
@@ -12,6 +16,10 @@ namespace {
 Status invalid(std::string message, std::string detail = {}) {
   return Status::failure(ErrorCode::InvalidArgument, std::move(message), std::move(detail));
 }
+
+// 2026-01-01T00:00:00Z. A scenario is a function of its parameters, so it carries a fixed time of
+// issue and never the time of the machine that generated it.
+constexpr Timestamp kScenarioIssuedAt{1767225600000};
 
 ProvenanceEntry chain_entry(const std::string& actor, MemberId member, GrantId grant,
                             Generation generation, Timestamp at, const Digest& previous,
@@ -106,35 +114,92 @@ Status validate_plan(const FederationPlan& plan) {
     return Status::failure(ErrorCode::TooLarge, "plan carries too many grants");
   }
   bool root_seen = false;
+  std::map<GrantId, Digest> known_grants;
   for (const AuthorityGrant& grant : plan.grants) {
     auto status = validate_grant(grant);
     if (!status.ok()) return status;
+    auto computed = compute_grant_digest(grant);
+    if (!computed) return Status::failure(computed.error);
+    if (*computed != grant.digest) {
+      return Status::failure(ErrorCode::IntegrityFailure, "plan grant digest does not match content",
+                             grant.id.to_string());
+    }
+    const auto known = known_grants.emplace(grant.id, grant.digest);
+    if (!known.second) {
+      if (known.first->second == grant.digest) continue;
+      return Status::failure(ErrorCode::DuplicateIdentity,
+                             "plan carries one grant identity with different content",
+                             grant.id.to_string());
+    }
     if (grant.federation != plan.federation) {
       return invalid("plan carries a grant for another federation", grant.id.to_string());
     }
     if (grant.parent.is_nil()) {
       if (root_seen) return invalid("plan carries more than one root grant");
       root_seen = true;
+      if (grant.action != AuthorityAction::Delegate) {
+        return invalid("plan root grant does not carry the delegate action", grant.id.to_string());
+      }
+      if (grant.grantor != plan.root_member) {
+        return invalid("plan root grant is not issued by the root member of the plan",
+                       grant.grantor.to_string());
+      }
     }
   }
   if (plan.bundles.size() > limits::kMaxBundlesPerFederation) {
     return Status::failure(ErrorCode::TooLarge, "plan carries too many bundles");
   }
+  std::map<PolicyBundleId, Digest> known_bundles;
   for (const PolicyBundle& bundle : plan.bundles) {
     auto status = verify_bundle(bundle);
     if (!status.ok()) return status;
     if (bundle.federation != plan.federation) {
       return invalid("plan carries a bundle for another federation", bundle.id.to_string());
     }
+    auto content = compute_bundle_content_digest(bundle);
+    if (!content) return Status::failure(content.error);
+    const auto known = known_bundles.emplace(bundle.id, *content);
+    if (!known.second && known.first->second != *content) {
+      return Status::failure(ErrorCode::DuplicateIdentity,
+                             "plan carries one bundle identity with different content",
+                             bundle.id.to_string());
+    }
   }
   if (plan.revocations.size() > limits::kMaxRevocations) {
     return Status::failure(ErrorCode::TooLarge, "plan carries too many revocations");
   }
+  SequenceNumber last_sequence{};
+  for (const RevocationRecord& record : plan.revocations) {
+    auto status = validate_revocation(record);
+    if (!status.ok()) return status;
+    if (record.federation != plan.federation) {
+      return invalid("plan carries a revocation for another federation", record.id.to_string());
+    }
+    auto computed = compute_revocation_digest(record);
+    if (!computed) return Status::failure(computed.error);
+    if (*computed != record.digest) {
+      return Status::failure(ErrorCode::IntegrityFailure, "plan revocation digest does not match content",
+                             record.id.to_string());
+    }
+    if (record.sequence <= last_sequence) {
+      return Status::failure(ErrorCode::Reordered, "plan revocations are not ordered by sequence",
+                             record.id.to_string());
+    }
+    last_sequence = record.sequence;
+  }
+  std::map<SiteId, MemberId> owners;
+  for (const auto& entry : plan.membership.entries) owners.emplace(entry.second, entry.first);
   std::set<std::string> sites;
   for (const PlanSite& entry : plan.sites) {
     if (entry.member.is_nil() || entry.site.is_nil()) return invalid("plan carries an empty site entry");
     if (!sites.insert(entry.site.to_string()).second) {
       return Status::failure(ErrorCode::DuplicateIdentity, "plan repeats a site identity",
+                             entry.site.to_string());
+    }
+    // A site belongs to exactly one member, and the membership of the plan says to which.
+    const auto owner = owners.find(entry.site);
+    if (owner != owners.end() && owner->second != entry.member) {
+      return Status::failure(ErrorCode::Conflict, "plan site contradicts the membership of the plan",
                              entry.site.to_string());
     }
   }
@@ -283,7 +348,17 @@ Result<FederationPlan> load_plan(const std::filesystem::path& path) {
 Status save_plan(const FederationPlan& plan, const std::filesystem::path& path) {
   const Status validity = validate_plan(plan);
   if (!validity.ok()) return validity;
-  return platform::write_file_atomic(path, plan_to_json(plan).dump(true) + "\n");
+  const std::string text = plan_to_json(plan).dump(true) + "\n";
+  // A plan is written only when load_plan can read it again: the same bounds, before the file exists.
+  if (text.size() > limits::kMaxJsonDocumentBytes) {
+    return Status::failure(ErrorCode::TooLarge, "plan exceeds the size of a readable plan file",
+                           std::to_string(text.size()));
+  }
+  auto parsed = JsonValue::parse(text);
+  if (!parsed) return Status::failure(parsed.error);
+  auto readable = plan_from_json(*parsed);
+  if (!readable) return Status::failure(readable.error);
+  return platform::write_file_atomic(path, text);
 }
 
 Result<FederationPlan> generate_scenario(std::uint64_t seed, std::size_t site_count,
@@ -297,7 +372,7 @@ Result<FederationPlan> generate_scenario(std::uint64_t seed, std::size_t site_co
                                            "scenario needs between 1 and 16 bundles per publisher");
   }
   IdGenerator ids(seed);
-  const Timestamp issued_at{platform::system_now_millis()};
+  const Timestamp issued_at = kScenarioIssuedAt;
 
   FederationPlan plan;
   plan.federation.value = ids.next();
@@ -404,7 +479,12 @@ Result<LocalOverride> make_override_for_subject(IdGenerator& ids, const Federati
     return Result<LocalOverride>::failure(ErrorCode::NotFound, "no policy addresses this subject",
                                           domain + "/" + subject);
   }
-  if (entry->source_rule.is_nil() || entry->source_bundle.is_nil()) {
+  // Withheld, revoked, incompatible and undecided policy names where it came from, but it does not
+  // govern the subject, so there is nothing an override could be bound to.
+  const bool governs = entry->state != EntryState::Withheld && entry->state != EntryState::Revoked &&
+                       entry->state != EntryState::Incompatible &&
+                       entry->state != EntryState::Indeterminate;
+  if (!governs || entry->source_rule.is_nil() || entry->source_bundle.is_nil()) {
     return Result<LocalOverride>::failure(ErrorCode::InvalidState,
                                           "governing policy has no source this site holds",
                                           domain + "/" + subject);

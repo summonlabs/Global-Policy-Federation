@@ -103,6 +103,8 @@ struct SiteStatus {
   std::size_t stale_compilations{0};
   std::size_t worker_threads{0};
   std::size_t queued_tasks{0};
+  // True until a synchronization over the current connection was applied. A connection alone
+  // verifies nothing: connected and partitioned can both be true.
   bool partitioned{true};
   bool connected{false};
   bool stopping{false};
@@ -167,6 +169,7 @@ class SiteRuntime {
     Epoch store_epoch{};
     Generation global_generation{};
     Generation local_generation{};
+    std::uint64_t policy_revision{0};
     Timestamp now{};
     Timestamp last_contact_at{};
     bool partitioned{true};
@@ -177,7 +180,20 @@ class SiteRuntime {
   void worker_loop();
   Result<EffectivePolicy> build_effective(const CompileTask& task) const;
   void emit(const SiteEvent& event) const;
+  Result<EffectivePolicy> compile_locked(Timestamp now, std::unique_lock<std::mutex>& lock);
+  // Tries, appends and applies one record. Nothing changes when it returns a failure.
+  Status commit_locked(StoreRecordKind kind, const std::string& payload, Timestamp now);
   Status append_receipt_locked(Receipt receipt, Timestamp now);
+  void complete_acceptance_receipts_locked();
+  Status restore_ledger_locked(Timestamp now);
+  void set_partitioned_locked(bool partitioned);
+  Status apply_sync(const SyncResponseMessage& response, Epoch federation_epoch, Timestamp now,
+                    std::size_t* accepted_count, std::size_t* rejected_count);
+  Status exchange_sync(std::shared_ptr<net::Socket>& socket, Epoch& federation_epoch,
+                       SyncResponseMessage& response, std::string& lost);
+  Status exchange_receipts(Timestamp now, std::shared_ptr<net::Socket>& socket, std::size_t& acknowledged,
+                           std::string& lost);
+  void drop_connection(const std::shared_ptr<net::Socket>& used, const std::string& reason);
   bool authority_allows_bundle_locked(const PolicyBundle& bundle, Timestamp now,
                                       std::string* reason) const;
   void start_workers();
@@ -185,12 +201,16 @@ class SiteRuntime {
   Status shutdown_internal(bool report_event);
 
   mutable std::mutex mutex_;
+  // Keeps one request and its answer together on the connection. Taken before the state lock,
+  // never under it, and no callback runs while it is held.
+  std::mutex exchange_mutex_;
   std::condition_variable work_available_;
   std::condition_variable work_finished_;
   std::deque<std::shared_ptr<CompileTask>> queue_;
   std::vector<std::thread> workers_;
   std::unique_ptr<DurableStore> store_;
-  std::unique_ptr<net::Socket> socket_;
+  // Shared with an exchange in progress, so that disconnecting never frees what it reads from.
+  std::shared_ptr<net::Socket> socket_;
   SiteEventListener listener_;
   SiteConfig config_{};
   PersistedSiteState state_{};
@@ -201,6 +221,8 @@ class SiteRuntime {
   Timestamp last_contact_at_{};
   std::vector<Receipt> pending_receipts_;
   SiteStatus status_{};
+  // Counts every change of what effective policy is built from, also those no generation shows.
+  std::uint64_t policy_revision_{0};
   bool stopping_{false};
   bool workers_started_{false};
   bool stopped_{false};
@@ -274,6 +296,10 @@ class FederationRuntime {
   Status handle_session(net::Socket& socket, Timestamp now);
   SyncResponseMessage build_sync_response_locked(const SyncRequestMessage& request) const;
   Status persist_bundle_locked(const PolicyBundle& bundle, Timestamp now);
+  Status persist_grant_locked(GrantId id, Timestamp now);
+  Status revocation_is_covered_locked(const RevocationRecord& record,
+                                      const MembershipBinding* membership) const;
+  Status record_receipt_locked(const Receipt& receipt, Timestamp now, bool* present);
   Status append_record_locked(StoreRecordKind kind, std::string payload, Timestamp now);
 
   mutable std::mutex mutex_;

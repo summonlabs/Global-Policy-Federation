@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 namespace gpf {
 namespace {
@@ -142,6 +143,10 @@ class JsonParser {
   Result<JsonValue> parse_object(std::size_t depth) {
     consume('{');
     JsonValue::Object fields;
+    // Comparing each key with all earlier ones is quadratic work for an object as large as the
+    // element limit allows, so a larger object looks its keys up.
+    constexpr std::size_t kCompareDirectly = 32;
+    std::set<std::string> seen;
     skip_whitespace();
     if (consume('}')) return Result<JsonValue>::success(JsonValue::object(std::move(fields)));
     while (true) {
@@ -150,11 +155,19 @@ class JsonParser {
       std::string key;
       auto status = parse_string(key);
       if (!status.ok()) return Result<JsonValue>::failure(status.error);
-      for (const auto& existing : fields) {
-        if (existing.first == key) {
-          return Result<JsonValue>::failure(ErrorCode::MalformedInput, "duplicate json object key",
-                                            escape_preview(key));
+      bool duplicate = false;
+      if (fields.size() < kCompareDirectly) {
+        duplicate = std::any_of(fields.begin(), fields.end(),
+                                [&key](const auto& existing) { return existing.first == key; });
+      } else {
+        if (seen.empty()) {
+          for (const auto& existing : fields) seen.insert(existing.first);
         }
+        duplicate = !seen.insert(key).second;
+      }
+      if (duplicate) {
+        return Result<JsonValue>::failure(ErrorCode::MalformedInput, "duplicate json object key",
+                                          escape_preview(key));
       }
       skip_whitespace();
       if (!consume(':')) return fail("json object member needs ':'");
@@ -333,6 +346,35 @@ class JsonParser {
   std::size_t index_{0};
   std::size_t elements_{0};
 };
+
+bool readable_string(std::string_view text) noexcept {
+  return text.size() <= limits::kMaxJsonStringBytes && is_valid_utf8(text);
+}
+
+// The bounds the parser applies, asked of a value before it is written: the element limit is for
+// the whole document, keys are strings like any other, and no key appears twice.
+bool shape_is_readable(const JsonValue& value, std::size_t max_depth, std::size_t& elements_left) {
+  if (max_depth == 0 || elements_left == 0) return false;
+  --elements_left;
+  if (value.is_string()) return readable_string(value.as_string());
+  if (value.is_array()) {
+    for (const auto& item : value.array_items()) {
+      if (!shape_is_readable(item, max_depth - 1, elements_left)) return false;
+    }
+  }
+  if (value.is_object()) {
+    std::vector<std::string_view> keys;
+    keys.reserve(value.object_items().size());
+    for (const auto& field : value.object_items()) {
+      if (!readable_string(field.first)) return false;
+      if (!shape_is_readable(field.second, max_depth - 1, elements_left)) return false;
+      keys.push_back(field.first);
+    }
+    std::sort(keys.begin(), keys.end());
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) return false;
+  }
+  return true;
+}
 
 void dump_value(const JsonValue& value, bool canonical, std::string& out) {
   switch (value.type()) {
@@ -740,17 +782,8 @@ std::size_t JsonValue::node_count() const noexcept {
 }
 
 bool JsonValue::has_valid_shape(std::size_t max_depth) const noexcept {
-  if (max_depth == 0) return false;
-  if (array_.size() > limits::kMaxJsonElements) return false;
-  if (object_.size() > limits::kMaxJsonElements) return false;
-  if (string_.size() > limits::kMaxJsonStringBytes) return false;
-  for (const auto& item : array_) {
-    if (!item.has_valid_shape(max_depth - 1)) return false;
-  }
-  for (const auto& field : object_) {
-    if (!field.second.has_valid_shape(max_depth - 1)) return false;
-  }
-  return true;
+  std::size_t elements_left = limits::kMaxJsonElements;
+  return shape_is_readable(*this, max_depth, elements_left);
 }
 
 std::string JsonValue::dump(bool canonical) const {

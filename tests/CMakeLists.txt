@@ -54,3 +54,50 @@ gpf_add_test(test_multiprocess
   "$<TARGET_FILE:gpfctl>"
   "$<TARGET_FILE:gpf-federation>"
   "$<TARGET_FILE:gpf-site>")
+
+# The contract suites: one program per subject.
+file(GLOB GPF_CONTRACT_SUITES CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+  "contract/test_contract_*.cpp")
+foreach(suite IN LISTS GPF_CONTRACT_SUITES)
+  get_filename_component(suite_name "${suite}" NAME_WE)
+  if((suite_name MATCHES "^test_contract_(tool|cluster)" AND NOT TARGET gpfctl) OR
+     (suite_name STREQUAL "test_contract_benchmark" AND NOT TARGET gpf_benchmarks))
+    continue()
+  endif()
+  add_executable(${suite_name} ${suite} test_main.cpp test_support.cpp)
+  target_link_libraries(${suite_name} PRIVATE gpf)
+  target_include_directories(${suite_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(${suite_name} PRIVATE cxx_std_20)
+  target_compile_definitions(${suite_name} PRIVATE
+    GPF_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    GPF_CRASH_HELPER_PATH="$<TARGET_FILE:gpf_store_crash_helper>")
+  add_dependencies(${suite_name} gpf_store_crash_helper)
+  if(TARGET gpfctl)
+    target_compile_definitions(${suite_name} PRIVATE
+      GPF_CTL_PATH="$<TARGET_FILE:gpfctl>"
+      GPF_FEDERATION_PATH="$<TARGET_FILE:gpf-federation>"
+      GPF_SITE_PATH="$<TARGET_FILE:gpf-site>")
+    add_dependencies(${suite_name} gpfctl gpf-federation gpf-site)
+  endif()
+  if(TARGET gpf_benchmarks)
+    target_compile_definitions(${suite_name} PRIVATE GPF_BENCHMARK_PATH="$<TARGET_FILE:gpf_benchmarks>")
+    add_dependencies(${suite_name} gpf_benchmarks)
+  endif()
+  if(MSVC)
+    target_compile_options(${suite_name} PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8 /EHsc)
+    if(GPF_WARNINGS_AS_ERRORS)
+      target_compile_options(${suite_name} PRIVATE /WX)
+    endif()
+  else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(${suite_name} PRIVATE Threads::Threads)
+    target_compile_options(${suite_name} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    if(GPF_WARNINGS_AS_ERRORS)
+      target_compile_options(${suite_name} PRIVATE -Werror)
+    endif()
+  endif()
+  if(WIN32)
+    target_link_libraries(${suite_name} PRIVATE ws2_32)
+  endif()
+  add_test(NAME ${suite_name} COMMAND $<TARGET_FILE:${suite_name}>)
+endforeach()

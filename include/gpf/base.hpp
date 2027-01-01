@@ -53,7 +53,9 @@ inline constexpr std::size_t kMaxQueueDepth = 4096;
 inline constexpr std::size_t kMaxStoreRecordBytes = 8u * 1024u * 1024u;
 inline constexpr std::uint64_t kMaxWalBytes = 256ull * 1024ull * 1024ull;
 inline constexpr std::size_t kMaxPendingReceipts = 4096;
-inline constexpr std::uint64_t kMaxGenerationValue = 0xFFFFFFFFFFFFFEFFull;
+// Generations, sequence numbers and epochs travel in records and messages as JSON integers, which
+// end at INT64_MAX: a larger counter would be written as a negative number nobody can read again.
+inline constexpr std::uint64_t kMaxGenerationValue = 0x7FFFFFFFFFFFFFFFull;
 inline constexpr std::size_t kMaxOverrideExplanationEntries = 64;
 inline constexpr std::size_t kMaxReconnectSyncRules = 8192;
 

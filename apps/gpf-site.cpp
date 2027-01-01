@@ -4,72 +4,141 @@
 // from the federation, activates it, reports receipts, and keeps working through a partition
 // exactly as far as its accepted policy permits.
 
+#include "cli.hpp"
 #include "gpf/plan.hpp"
 #include "gpf/platform.hpp"
 #include "gpf/runtime.hpp"
 
-#include <cstdio>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
 #include <iostream>
-#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
 using namespace gpf;
-
-void usage() {
-  std::cout <<
-      "gpf-site — Global Policy Federation site agent\n"
-      "\n"
-      "usage:\n"
-      "  gpf-site run --plan FILE --site-index N --store DIR --connect HOST:PORT\n"
-      "               [--sync-count N] [--seed N] [--override DOMAIN/SUBJECT=VALUE]\n"
-      "               [--override-reason TEXT] [--out FILE] [--json]\n"
-      "\n"
-      "exit codes: 0 synced, 2 partitioned (no federation contact), 1 failure\n";
-}
-
-std::map<std::string, std::string> parse_options(int argc, char** argv, int start) {
-  std::map<std::string, std::string> options;
-  for (int i = start; i < argc; ++i) {
-    std::string argument = argv[i];
-    if (argument.rfind("--", 0) != 0) continue;
-    const std::size_t equals = argument.find('=');
-    if (equals != std::string::npos) {
-      options[argument.substr(2, equals - 2)] = argument.substr(equals + 1);
-      continue;
-    }
-    const std::string key = argument.substr(2);
-    if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) {
-      options[key] = argv[++i];
-    } else {
-      options[key] = "true";
-    }
-  }
-  return options;
-}
-
-std::uint64_t option_u64(const std::map<std::string, std::string>& options, const std::string& key,
-                         std::uint64_t fallback) {
-  const auto found = options.find(key);
-  if (found == options.end()) return fallback;
-  return std::strtoull(found->second.c_str(), nullptr, 10);
-}
 
 int fail(const std::string& message, int code = 1) {
   std::cerr << "gpf-site: " << message << "\n";
   return code;
 }
 
+int usage(int code) {
+  if (!cli::print_text(
+          "gpf-site — Global Policy Federation site agent\n"
+          "\n"
+          "usage:\n"
+          "  gpf-site run --plan FILE --site-index N --store DIR --connect HOST:PORT\n"
+          "               [--sync-count N] [--seed N] [--capabilities NAME=VERSION,...|none]\n"
+          "               [--override DOMAIN/SUBJECT=VALUE] [--override-reason TEXT]\n"
+          "               [--override-author TEXT] [--out FILE] [--json]\n"
+          "\n"
+          "exit codes: 0 synced, 2 partitioned (no federation contact), 1 failure\n")) {
+    return fail("cannot write to standard output");
+  }
+  return code;
+}
+
 bool parse_endpoint(const std::string& text, std::string* host, std::uint16_t* port) {
   const std::size_t colon = text.rfind(':');
-  if (colon == std::string::npos || colon == 0 || colon + 1 >= text.size()) return false;
-  *host = text.substr(0, colon);
-  const unsigned long value = std::strtoul(text.substr(colon + 1).c_str(), nullptr, 10);
-  if (value == 0 || value > 65535) return false;
+  if (colon == std::string::npos || colon == 0) return false;
+  std::string name = text.substr(0, colon);
+  // An IPv6 literal may stand in brackets, which separate it from the port.
+  if (name.size() > 2 && name.front() == '[' && name.back() == ']') name = name.substr(1, name.size() - 2);
+  std::uint64_t value = 0;
+  if (!cli::parse_whole_number(text.substr(colon + 1), 65535, value) || value == 0) return false;
+  if (!net::is_valid_host(name)) return false;
+  *host = name;
   *port = static_cast<std::uint16_t>(value);
   return true;
+}
+
+// The capabilities of one --capabilities option, checked as a whole before anything is stored.
+Status parse_capabilities(const std::string& text, SiteCapabilitySnapshot& declaration) {
+  if (text == "none") return Status::success();
+  for (const std::string& entry : split_ascii(text, ',')) {
+    const std::size_t equals = entry.find('=');
+    if (equals == std::string::npos) {
+      return Status::failure(ErrorCode::InvalidArgument, "entries must be NAME=VERSION",
+                             escape_preview(entry));
+    }
+    auto version = SemanticVersion::parse(entry.substr(equals + 1));
+    if (!version) return Status::failure(version.error);
+    declaration.capabilities.push_back(CapabilityRef{entry.substr(0, equals), *version});
+  }
+  return validate_capability_snapshot(declaration);
+}
+
+// What the command line says about a local override. The rule it is bound to is known only after
+// the site holds policy; everything else is checked before the store is opened.
+struct OverrideRequest {
+  std::string domain;
+  std::string subject;
+  std::string text;
+  SettingValue value;
+  std::string author{"site-operator"};
+  std::string reason{"local operating envelope"};
+};
+
+Status parse_override(const std::string& text, OverrideRequest& request) {
+  const std::size_t equals = text.find('=');
+  const std::size_t slash = text.find('/');
+  if (slash == std::string::npos || equals == std::string::npos || equals < slash) {
+    return Status::failure(ErrorCode::InvalidArgument, "--override must be DOMAIN/SUBJECT=VALUE");
+  }
+  request.domain = text.substr(0, slash);
+  request.subject = text.substr(slash + 1, equals - slash - 1);
+  request.text = text.substr(equals + 1);
+  const std::size_t digits = request.text.rfind('-', 0) == 0 ? 1 : 0;
+  const bool whole_number = request.text.size() > digits &&
+                            request.text.find_first_not_of("0123456789", digits) == std::string::npos;
+  if (whole_number) {
+    errno = 0;
+    const long long number = std::strtoll(request.text.c_str(), nullptr, 10);
+    if (errno == ERANGE) {
+      return Status::failure(ErrorCode::Overflow, "the override value does not fit a 64-bit integer",
+                             escape_preview(request.text));
+    }
+    request.value = SettingValue::integer_value(number);
+  } else if (request.text == "true" || request.text == "false") {
+    request.value = SettingValue::boolean_value(request.text == "true");
+  } else {
+    request.value = SettingValue::text_value(request.text);
+  }
+
+  // The record a site would register is judged with a binding that stands for the real one.
+  LocalOverride probe;
+  probe.id.value.bytes.fill(1);
+  probe.federation.value = probe.id.value;
+  probe.site.value = probe.id.value;
+  probe.member.value = probe.id.value;
+  probe.target_rule.value = probe.id.value;
+  probe.target_bundle.value = probe.id.value;
+  probe.target_rule_digest.bytes.fill(1);
+  probe.target_bundle_digest.bytes.fill(1);
+  probe.target_bundle_generation = Generation{1};
+  probe.local_generation = Generation{1};
+  probe.domain = request.domain;
+  probe.subject = request.subject;
+  probe.value = request.value;
+  probe.author = request.author;
+  probe.reason = request.reason;
+  return validate_override(probe);
+}
+
+// The compiler's verdict on one override: what the decision trail says about exactly this record.
+std::string override_verdict(const EffectivePolicy& policy, OverrideId id) {
+  for (const Receipt& receipt : policy.receipts) {
+    if (receipt.override_id != id) continue;
+    return receipt.kind == ReceiptKind::Overridden ? std::string("applied")
+                                                   : "refused:" + receipt.reason_code;
+  }
+  return "refused:no-effective-entry";
 }
 
 JsonValue summarise_effective(const EffectivePolicy& policy) {
@@ -88,7 +157,7 @@ JsonValue summarise_effective(const EffectivePolicy& policy) {
         {"kind", JsonValue::text(receipt_kind_name(receipt.kind))},
         {"reason_code", JsonValue::text(receipt.reason_code)},
         {"rule", JsonValue::text(receipt.rule.to_string())},
-        {"detail", JsonValue::text(receipt.detail.substr(0, 160))},
+        {"detail", JsonValue::text(cli::clip(receipt.detail, 160))},
     }));
   }
   JsonValue::Array entries;
@@ -125,49 +194,71 @@ JsonValue summarise_effective(const EffectivePolicy& policy) {
   });
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  net::ensure_initialized();
-  if (argc < 2) {
-    usage();
-    return 2;
-  }
-  const std::string command = argv[1];
-  if (command == "help" || command == "--help") {
-    usage();
-    return 0;
-  }
-  if (command != "run") {
-    usage();
-    return 2;
-  }
-  const auto options = parse_options(argc, argv, 2);
-  const auto plan_option = options.find("plan");
-  const auto store_option = options.find("store");
-  const auto connect_option = options.find("connect");
-  if (plan_option == options.end() || store_option == options.end() || connect_option == options.end()) {
+int run(const std::vector<std::string>& arguments) {
+  if (arguments.size() < 2) return usage(2);
+  const std::string& command = arguments[1];
+  if (command == "help" || command == "--help") return usage(0);
+  if (command != "run") return usage(2);
+  cli::CommandLine line = cli::parse_command_line(arguments, 2,
+                                                  {{"plan", true},
+                                                   {"site-index", true},
+                                                   {"store", true},
+                                                   {"connect", true},
+                                                   {"sync-count", true},
+                                                   {"seed", true},
+                                                   {"capabilities", true},
+                                                   {"override", true},
+                                                   {"override-reason", true},
+                                                   {"override-author", true},
+                                                   {"out", true},
+                                                   {"json", false}});
+  std::uint64_t site_index = 0;
+  std::uint64_t sync_count = 1;
+  cli::read_number(line, "site-index", 0, limits::kMaxSitesPerFederation, site_index);
+  cli::read_number(line, "sync-count", 1, UINT64_MAX, sync_count);
+  std::uint64_t seed = 1000 + site_index;
+  cli::read_number(line, "seed", 0, UINT64_MAX, seed);
+  if (!line.problem.empty()) return fail(line.problem);
+  if (!line.has("plan") || !line.has("store") || !line.has("connect")) {
     return fail("run needs --plan FILE --store DIR --connect HOST:PORT");
   }
-  auto plan = load_plan(plan_option->second);
-  if (!plan) return fail("cannot load plan: " + plan.error.to_string());
-  const std::size_t site_index = static_cast<std::size_t>(option_u64(options, "site-index", 0));
-  if (site_index >= plan->sites.size()) return fail("site index is out of range");
-  const PlanSite& entry = plan->sites[site_index];
-
   std::string host;
   std::uint16_t port = 0;
-  if (!parse_endpoint(connect_option->second, &host, &port)) {
+  if (!parse_endpoint(line.text("connect"), &host, &port)) {
     return fail("connect endpoint must be HOST:PORT");
   }
+  SiteCapabilitySnapshot declaration;
+  if (line.has("capabilities")) {
+    const Status status = parse_capabilities(line.text("capabilities"), declaration);
+    if (!status.ok()) return fail("invalid --capabilities: " + status.error.to_string());
+  }
+  OverrideRequest request;
+  if (line.has("override-author")) request.author = line.text("override-author");
+  if (line.has("override-reason")) request.reason = line.text("override-reason");
+  if (line.has("override")) {
+    const Status status = parse_override(line.text("override"), request);
+    if (!status.ok()) return fail("invalid override: " + status.error.to_string());
+  }
+  const std::filesystem::path plan_path = cli::path_of(line.text("plan"));
+  const std::filesystem::path store_path = cli::path_of(line.text("store"));
+  const std::filesystem::path out_path =
+      line.has("out") ? cli::path_of(line.text("out")) : std::filesystem::path();
+  if (!out_path.empty() && cli::same_file(out_path, plan_path)) return fail("--out names the plan itself");
+  if (!out_path.empty() && cli::is_store_file(store_path, out_path)) {
+    return fail("--out names a file of the store itself");
+  }
+  auto plan = load_plan(plan_path);
+  if (!plan) return fail("cannot load plan: " + plan.error.to_string());
+  if (site_index >= plan->sites.size()) return fail("site index is out of range");
+  const PlanSite& entry = plan->sites[static_cast<std::size_t>(site_index)];
 
   SiteConfig config;
   config.federation = plan->federation;
   config.member = entry.member;
   config.site = entry.site;
   config.root_member = plan->root_member;
-  config.store_directory = store_option->second;
-  config.id_seed = option_u64(options, "seed", 1000 + site_index);
+  config.store_directory = store_path;
+  config.id_seed = seed;
   config.worker_threads = 1;
 
   auto runtime = SiteRuntime::open(config);
@@ -179,30 +270,20 @@ int main(int argc, char** argv) {
   // capability-gated policy rather than silently assumed to support it.
   // The declaration is durable: an operator states capabilities once, and a restart does not
   // silently withdraw them. Omitting the flag keeps what the store already holds.
-  const auto capabilities_option = options.find("capabilities");
-  if (capabilities_option != options.end()) {
-    SiteCapabilitySnapshot declaration;
+  if (line.has("capabilities")) {
     declaration.catalog_generation = plan->catalog.generation;
-    if (capabilities_option->second != "none") {
-      for (const std::string& entry_text : split_ascii(capabilities_option->second, ',')) {
-        const std::size_t equals = entry_text.find('=');
-        if (equals == std::string::npos) return fail("--capabilities entries must be NAME=VERSION");
-        auto version = SemanticVersion::parse(entry_text.substr(equals + 1));
-        if (!version) return fail("invalid capability version: " + version.error.to_string());
-        declaration.capabilities.push_back(CapabilityRef{entry_text.substr(0, equals), *version});
-      }
-    }
     const Status declared = (*runtime)->set_capabilities(declaration);
     if (!declared.ok()) return fail("cannot declare capabilities: " + declared.error.to_string());
   }
 
-  const bool connected = (*runtime)->connect(host, port).ok();
+  const Status connection = (*runtime)->connect(host, port);
 
   std::size_t accepted_total = 0;
   std::size_t rejected_total = 0;
   std::size_t syncs = 0;
-  const std::uint64_t sync_count = option_u64(options, "sync-count", 1);
-  if (connected) {
+  // 0 synchronized, 2 the federation was not reachable, 1 it was reachable and a sync failed.
+  int outcome = 0;
+  if (connection.ok()) {
     for (std::uint64_t i = 0; i < sync_count; ++i) {
       std::size_t accepted = 0;
       std::size_t rejected = 0;
@@ -210,6 +291,15 @@ int main(int argc, char** argv) {
                                                   &rejected);
       if (!status.ok()) {
         std::cerr << "gpf-site: sync failed: " << status.error.to_string() << "\n";
+        // A connection that was lost is a partition; an answer that was refused, or a decision that
+        // could not be stored, is a failure. Either way nothing was verified with the federation, so
+        // the policy is used as in a partition.
+        const ErrorCode code = status.error.code;
+        const bool lost = !(*runtime)->is_connected() &&
+                          (code == ErrorCode::NotConnected || code == ErrorCode::IoError ||
+                           code == ErrorCode::Unavailable);
+        outcome = lost ? 2 : 1;
+        (*runtime)->disconnect("sync failed");
         break;
       }
       accepted_total += accepted;
@@ -217,7 +307,9 @@ int main(int argc, char** argv) {
       ++syncs;
     }
   } else {
-    std::cerr << "gpf-site: federation is unreachable; continuing without new global authority\n";
+    outcome = 2;
+    std::cerr << "gpf-site: federation is unreachable; continuing without new global authority: "
+              << connection.error.to_string() << "\n";
   }
 
   // Activation: compile effective policy on the runtime's worker and record the receipts it
@@ -227,31 +319,17 @@ int main(int argc, char** argv) {
   if (!compiled) return fail("compilation failed: " + compiled.error.to_string());
 
   std::string override_state = "none";
-  const auto override_option = options.find("override");
-  if (override_option != options.end()) {
-    const std::size_t slash = override_option->second.find('/');
-    const std::size_t equals = override_option->second.find('=');
-    if (slash == std::string::npos || equals == std::string::npos || equals < slash) {
-      return fail("--override must be DOMAIN/SUBJECT=VALUE");
-    }
-    const std::string domain = override_option->second.substr(0, slash);
-    const std::string subject = override_option->second.substr(slash + 1, equals - slash - 1);
-    const std::string value_text = override_option->second.substr(equals + 1);
-    SettingValue value = SettingValue::unset();
-    char* end = nullptr;
-    const long long numeric = std::strtoll(value_text.c_str(), &end, 10);
-    if (end != nullptr && *end == '\0' && !value_text.empty()) {
-      value = SettingValue::integer_value(numeric);
-    } else if (value_text == "true" || value_text == "false") {
-      value = SettingValue::boolean_value(value_text == "true");
-    } else {
-      value = SettingValue::text_value(value_text);
-    }
+  if (line.has("override")) {
+    const std::string& domain = request.domain;
+    const std::string& subject = request.subject;
 
     // The override must name the delegated authority it uses when the governing rule requires one.
     const EffectiveEntry* governed = compiled->find(domain, subject);
     GrantId authority;
+    SettingValue value = request.value;
     if (governed != nullptr) {
+      // "95" is a number only where the subject does not hold text.
+      if (governed->value.type == SettingValue::Type::Text) value = SettingValue::text_value(request.text);
       const AuthorityLedger ledger = (*runtime)->ledger();
       const AuthorityDecision decision = ledger.evaluate(
           entry.member, AuthorityAction::OverridePolicy, RuleScope::for_sites({entry.site}), domain,
@@ -263,40 +341,32 @@ int main(int argc, char** argv) {
     const std::uint64_t invocation_seed =
         config.id_seed ^ 0xABCDEFull ^ static_cast<std::uint64_t>(platform::system_now_millis());
     IdGenerator ids(invocation_seed);
+    // Every override creates the next local generation, which is what tells a newer decision about a
+    // subject from the one it replaces.
+    const auto generation = (*runtime)->status().local_generation.next();
+    if (!generation) return fail("no local generation is left: " + generation.error.to_string());
     auto record = make_override_for_subject(ids, *plan, entry, *compiled, domain, subject,
                                             std::move(value), authority,
-                                            options.count("override-author") != 0
-                                                ? options.at("override-author")
-                                                : "site-operator",
-                                            options.count("override-reason") != 0
-                                                ? options.at("override-reason")
-                                                : "local operating envelope",
-                                            Timestamp{platform::system_now_millis()}, Generation{1});
+                                            request.author, request.reason,
+                                            Timestamp{platform::system_now_millis()}, *generation);
     if (!record) {
-      override_state = "unbound:" + record.error.message;
+      // No rule this site holds governs the subject, so there is nothing the override could replace.
+      std::cerr << "gpf-site: override is not registered: " << record.error.to_string() << "\n";
+      override_state = std::string("refused:") + reasons::kOverrideWithoutBase;
     } else {
       bool accepted = false;
       std::string reason;
       const Status status = (*runtime)->register_override(*record, &accepted, &reason);
       if (!status.ok()) return fail("override registration failed: " + status.error.to_string());
-      override_state = accepted ? "registered" : ("refused:" + reason);
       if (accepted) {
         std::size_t override_receipts = 0;
         auto recompiled =
             (*runtime)->activate(Timestamp{platform::system_now_millis()}, &override_receipts);
-        if (recompiled) {
-          compiled = std::move(recompiled);
-          activation_receipts += override_receipts;
-          // Registration is not application: the outcome reported here is the compiler's verdict.
-          const EffectiveEntry* result = compiled->find(domain, subject);
-          if (result != nullptr && result->state == EntryState::Overridden) {
-            override_state = "applied";
-          } else if (result != nullptr) {
-            override_state = "refused:" + result->reason_code;
-          } else {
-            override_state = "refused:no-effective-entry";
-          }
-        }
+        if (!recompiled) return fail("compilation failed: " + recompiled.error.to_string());
+        compiled = std::move(recompiled);
+        activation_receipts += override_receipts;
+        // Registration is not application: the outcome reported here is the compiler's verdict.
+        override_state = override_verdict(*compiled, record->id);
       } else {
         override_state = "refused:" + reason;
       }
@@ -306,13 +376,22 @@ int main(int argc, char** argv) {
   // Receipts are reported after activation, so the federation receives the evidence for the
   // decision the site actually made rather than only for the acceptance before it.
   std::size_t reported_total = 0;
-  if (connected) {
-    std::size_t reported = 0;
-    const Status report = (*runtime)->report_receipts(Timestamp{platform::system_now_millis()}, &reported);
-    if (!report.ok()) {
-      std::cerr << "gpf-site: receipt report failed: " << report.error.to_string() << "\n";
+  if (outcome == 0) {
+    // One report carries a bounded batch. A site whose trail is longer sends the rest as well, or
+    // its newest receipts would never leave it.
+    std::size_t pending = (*runtime)->status().pending_receipts;
+    while (pending > 0) {
+      std::size_t reported = 0;
+      const Status report = (*runtime)->report_receipts(Timestamp{platform::system_now_millis()}, &reported);
+      if (!report.ok()) {
+        std::cerr << "gpf-site: receipt report failed: " << report.error.to_string() << "\n";
+        break;
+      }
+      const std::size_t left = (*runtime)->status().pending_receipts;
+      if (left >= pending) break;
+      reported_total += pending - left;
+      pending = left;
     }
-    reported_total = reported;
   }
 
   const SiteStatus status = (*runtime)->status();
@@ -341,15 +420,25 @@ int main(int argc, char** argv) {
       {"stale_compilations", JsonValue::integer(static_cast<std::int64_t>(status.stale_compilations))},
       {"effective", summarise_effective(*compiled)},
   });
-  const auto out = options.find("out");
-  const std::string serialized = summary.dump(true);
-  if (out != options.end()) {
-    const Status written = platform::write_file_atomic(out->second, serialized + "\n");
+  const std::string serialized = summary.dump(true) + "\n";
+  if (!out_path.empty()) {
+    const Status written = platform::write_file_atomic(out_path, serialized);
     if (!written.ok()) return fail("cannot write summary: " + written.error.to_string());
   }
-  std::cout << serialized << std::endl;
+  if (!cli::print_text(serialized)) return fail("cannot write the summary to standard output");
 
   const Status shutdown_status = (*runtime)->shutdown();
   if (!shutdown_status.ok()) return fail("shutdown failed: " + shutdown_status.error.to_string());
-  return connected ? 0 : 2;
+  return outcome;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    net::ensure_initialized();
+    return run(cli::arguments_of(argc, argv));
+  } catch (const std::exception& error) {
+    return fail(std::string("unexpected failure: ") + error.what());
+  }
 }

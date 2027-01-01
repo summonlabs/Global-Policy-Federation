@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace gpf {
 namespace {
@@ -51,6 +54,44 @@ std::string describe_scope(const RuleScope& scope) {
     }
   }
   return "unknown scope";
+}
+
+// A receipt is refused by every reader once its detail exceeds the text limit, so a longer
+// description is shortened here. The entry keeps the full text.
+std::string bounded_detail(const std::string& text) {
+  if (text.size() <= limits::kMaxTextLength) return text;
+  constexpr std::string_view kEllipsis = "...";
+  std::size_t end = limits::kMaxTextLength - kEllipsis.size();
+  while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0u) == 0x80u) --end;
+  return text.substr(0, end) + std::string(kEllipsis);
+}
+
+// A subject is a pair: both halves may contain a slash, so a joined text would merge "a/b" + "c"
+// with "a" + "b/c".
+using SubjectKey = std::pair<std::string, std::string>;
+
+// Judges the grant an override cites: it has to be this member's own right to override policy, in
+// scope for this site and this conflict domain, with an unbroken chain.
+AuthorityOutcome judge_cited_grant(const AuthorityLedger& ledger, GrantId id, MemberId member,
+                                   const RuleScope& scope, const std::string& domain, Timestamp now,
+                                   const MembershipBinding* membership) {
+  const AuthorityGrant* grant = ledger.find_grant(id);
+  if (grant == nullptr || grant->grantee != member || grant->action != AuthorityAction::OverridePolicy) {
+    return AuthorityOutcome::NoGrant;
+  }
+  if (!scope_contains_scope(grant->scope, scope, membership)) return AuthorityOutcome::OutOfScope;
+  if (!grant->covers_domain(domain)) return AuthorityOutcome::DomainNotCovered;
+  return ledger.verify_chain(id, now, membership).outcome;
+}
+
+// Two different versions of one capability have no defined answer: the first one listed would win.
+bool repeats_a_capability(const std::vector<CapabilityRef>& capabilities) {
+  std::map<std::string, SemanticVersion> seen;
+  for (const CapabilityRef& entry : capabilities) {
+    const auto added = seen.emplace(entry.capability, entry.version);
+    if (!added.second && added.first->second != entry.version) return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -132,6 +173,7 @@ Status validate_receipt(const Receipt& receipt) {
   if (receipt.reason_code.empty() || receipt.reason_code.size() > limits::kMaxIdentifierLength) {
     return invalid("receipt reason code is missing or too long");
   }
+  if (!is_valid_utf8(receipt.reason_code)) return invalid("receipt reason code is not valid UTF-8");
   if (!is_valid_utf8(receipt.detail) || receipt.detail.size() > limits::kMaxTextLength) {
     return invalid("receipt detail is invalid or too long");
   }
@@ -197,7 +239,10 @@ Status seal_receipt(Receipt& receipt) {
 Status validate_conflict(const ConflictRecord& record) {
   if (!is_valid_identifier(record.domain)) return invalid("conflict domain is not a valid identifier");
   if (!is_valid_identifier(record.subject)) return invalid("conflict subject is not a valid identifier");
-  if (record.participants.size() < 2) return invalid("a conflict needs at least two participants");
+  // One rule identity stated differently by two bundles is a conflict with one participant.
+  if (record.participants.empty() || (record.participants.size() < 2 && record.bundles.size() < 2)) {
+    return invalid("a conflict needs at least two participants");
+  }
   if (record.reason_code.empty()) return invalid("conflict carries no reason code");
   if (!is_valid_utf8(record.detail)) return invalid("conflict detail is not valid UTF-8");
   return Status::success();
@@ -370,6 +415,21 @@ std::vector<const RuleView*> with_max_precedence(const std::vector<const RuleVie
   return out;
 }
 
+// Declared precedence orders mandatory rules of one scope level only. Rules of different levels
+// are not ordered by it, so the strongest rules of every level stand side by side.
+std::vector<const RuleView*> with_max_precedence_per_level(const std::vector<const RuleView*>& candidates) {
+  std::map<ScopeLevel, std::uint32_t> maximum;
+  for (const RuleView* candidate : candidates) {
+    std::uint32_t& highest = maximum[candidate->rule->scope.level];
+    if (candidate->rule->precedence > highest) highest = candidate->rule->precedence;
+  }
+  std::vector<const RuleView*> out;
+  for (const RuleView* candidate : candidates) {
+    if (candidate->rule->precedence == maximum[candidate->rule->scope.level]) out.push_back(candidate);
+  }
+  return out;
+}
+
 const char* blocking_reason_for(EntryState state) {
   switch (state) {
     case EntryState::Revoked: return reasons::kPolicyRevoked;
@@ -382,7 +442,8 @@ const char* blocking_reason_for(EntryState state) {
 
 void sort_views(std::vector<const RuleView*>& views) {
   std::sort(views.begin(), views.end(), [](const RuleView* a, const RuleView* b) {
-    return a->rule->id < b->rule->id;
+    if (a->rule->id != b->rule->id) return a->rule->id < b->rule->id;
+    return a->bundle->id < b->bundle->id;
   });
 }
 
@@ -398,7 +459,7 @@ int blocked_severity(EntryState state) {
 
 // Precedence contract, applied in this exact order:
 //   1. class: mandatory binds over default, default over advisory;
-//   2. for mandatory rules, the explicitly declared precedence value;
+//   2. for mandatory rules of the same scope level, the explicitly declared precedence value;
 //   3. for default and advisory rules, local policy authored by the site itself over
 //      federated policy (local sovereignty for non-binding policy).
 // Everything else is a conflict and is contained to the affected subject.
@@ -431,6 +492,7 @@ Resolution resolve_subject(const std::vector<RuleView>& views) {
                                    ? blocking_reason_for(resolution.state)
                                    : most_severe.front()->reason_code;
       resolution.detail = most_severe.front()->detail;
+      resolution.rule_class = most_severe.front()->rule->rule_class;
       for (const RuleView* view : most_severe) resolution.participants.push_back(view);
     }
     return resolution;
@@ -445,13 +507,13 @@ Resolution resolve_subject(const std::vector<RuleView>& views) {
   resolution.rule_class = highest;
 
   if (highest == RuleClass::Mandatory) {
-    std::vector<const RuleView*> top = with_max_precedence(candidates);
+    std::vector<const RuleView*> top = with_max_precedence_per_level(candidates);
     resolution.permission = most_restrictive_permission(top);
     // The tier is recorded even when the rules agree: an override is bound to the rule its author
     // saw, and that rule is still authoritative while it belongs to the agreeing tier.
     resolution.participants = top;
     if (same_value_for_all(top)) {
-      resolution.winner = select_winner(top);
+      resolution.winner = select_winner(with_max_precedence(top));
       resolution.state = resolution.winner->last_known_valid ? EntryState::LastKnownValid : EntryState::Active;
       resolution.reason_code = resolution.winner->last_known_valid ? reasons::kPolicyLastKnownValid
                                                                   : "mandatory-policy-applied";
@@ -464,12 +526,13 @@ Resolution resolve_subject(const std::vector<RuleView>& views) {
     return resolution;
   }
 
+  std::vector<const RuleView*> locals;
+  for (const RuleView* view : candidates) {
+    if (view->local) locals.push_back(view);
+  }
+  const std::vector<const RuleView*>& tier = locals.empty() ? candidates : locals;
+
   if (highest == RuleClass::Default) {
-    std::vector<const RuleView*> locals;
-    for (const RuleView* view : candidates) {
-      if (view->local) locals.push_back(view);
-    }
-    const std::vector<const RuleView*>& tier = locals.empty() ? candidates : locals;
     if (same_value_for_all(tier)) {
       resolution.winner = select_winner(tier);
       resolution.state = resolution.winner->last_known_valid ? EntryState::LastKnownValid : EntryState::Active;
@@ -489,14 +552,14 @@ Resolution resolve_subject(const std::vector<RuleView>& views) {
   // Advisory policy never binds. A disagreement among advisory rules is recorded, and the
   // resulting entry stays advisory rather than becoming an authoritative conflict.
   resolution.state = EntryState::Advisory;
-  resolution.winner = select_winner(candidates);
-  if (same_value_for_all(candidates)) {
+  resolution.winner = select_winner(tier);
+  if (same_value_for_all(tier)) {
     resolution.reason_code = reasons::kAdvisoryOnly;
     resolution.detail = "advisory policy: informational only";
   } else {
     resolution.reason_code = reasons::kContradictoryAdvisory;
     resolution.detail = "advisory rules disagree; advisory policy never binds";
-    resolution.participants = candidates;
+    resolution.participants = tier;
   }
   return resolution;
 }
@@ -511,6 +574,12 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
   policy.compiled_at = input.now;
   policy.runtime_version = input.runtime_version;
   policy.partitioned = input.partitioned;
+
+  if (repeats_a_capability(input.capabilities.capabilities) ||
+      repeats_a_capability(input.capability_catalog.capabilities)) {
+    return Result<EffectivePolicy>::failure(ErrorCode::DuplicateIdentity,
+                                            "capability view states two versions of one capability");
+  }
 
   // ---- 1. Applicable policy -------------------------------------------------------------
   std::vector<BundleRef> applicable;
@@ -531,7 +600,14 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     if (!status.ok()) return Result<EffectivePolicy>::failure(status.error);
   }
   std::sort(applicable.begin(), applicable.end(), [](const BundleRef& a, const BundleRef& b) {
-    return a.bundle->id < b.bundle->id;
+    if (a.bundle->id != b.bundle->id) return a.bundle->id < b.bundle->id;
+    if (a.bundle->global_generation != b.bundle->global_generation) {
+      return a.bundle->global_generation < b.bundle->global_generation;
+    }
+    if (a.bundle->integrity_digest != b.bundle->integrity_digest) {
+      return a.bundle->integrity_digest.bytes < b.bundle->integrity_digest.bytes;
+    }
+    return !a.local && b.local;
   });
 
   // A newer generation from the same publisher for the same scope replaces the older one. This
@@ -563,14 +639,16 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
   // ---- 2. Per-rule usability ------------------------------------------------------------
   std::vector<RuleView> views;
   std::vector<Receipt> superseded_receipts;
-  std::map<std::string, std::vector<std::size_t>> by_key;
+  std::map<SubjectKey, std::vector<std::size_t>> by_key;
   std::size_t considered = 0;
   for (const BundleRef& ref : applicable) {
     const PolicyBundle& bundle = *ref.bundle;
     const bool runtime_ok = bundle.required_runtime.backward_compatible_with(input.runtime_version);
     const bool catalog_ok = bundle.capability_catalog_generation <= input.capability_catalog.generation;
+    // Policy the site authored for itself is not subject to global revocation.
+    const AuthorityLedger* revocations = ref.local ? nullptr : input.authority;
     const bool bundle_revoked =
-        input.authority != nullptr && input.authority->is_bundle_revoked(bundle.id, input.now);
+        revocations != nullptr && revocations->is_bundle_revoked(bundle.id, input.now);
     const bool bundle_expired = bundle_is_expired_at(bundle, input.now);
     const bool bundle_not_yet =
         bundle.effective_from.ms != 0 && input.now.ms < bundle.effective_from.ms;
@@ -580,7 +658,14 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     const Generation newest = newest_by_publisher[publisher];
     const bool superseded = bundle.global_generation < newest;
 
-    for (const Rule& rule : bundle.rules) {
+    // Identity order, whatever order the bundle lists its rules in: the digest does not cover it.
+    std::vector<const Rule*> ordered_rules;
+    ordered_rules.reserve(bundle.rules.size());
+    for (const Rule& rule : bundle.rules) ordered_rules.push_back(&rule);
+    std::sort(ordered_rules.begin(), ordered_rules.end(),
+              [](const Rule* a, const Rule* b) { return a->id < b->id; });
+    for (const Rule* listed : ordered_rules) {
+      const Rule& rule = *listed;
       if (!rule.applies_to(input.member, input.site)) continue;
       if (++considered > input.max_rules) {
         return Result<EffectivePolicy>::failure(
@@ -598,7 +683,7 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
       view.bundle_digest = bundle.integrity_digest;
 
       const bool rule_revoked =
-          input.authority != nullptr && input.authority->is_rule_revoked(rule.id, input.now);
+          revocations != nullptr && revocations->is_rule_revoked(rule.id, input.now);
 
       if (superseded) {
         // A newer generation from the same publisher replaced this rule. The rule is not applied
@@ -646,34 +731,42 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
                       " but this site runs " + input.runtime_version.to_string();
       } else if (!catalog_ok) {
         view.blocked_state = EntryState::Indeterminate;
+        view.capability_outcome = NegotiationOutcome::CatalogStale;
         view.reason_code = reasons::kCatalogStale;
         view.detail = "bundle was authored against capability catalog generation " +
                       std::to_string(bundle.capability_catalog_generation.value) +
                       " which this site has not been told about";
       } else {
+        // The reported outcome is the one that decided: a refusal before a deferral, and an
+        // optional prerequisite only where nothing blocks.
         bool incompatible = false;
         bool deferred = false;
+        NegotiationOutcome refusing = NegotiationOutcome::Satisfied;
+        NegotiationOutcome deferring = NegotiationOutcome::Satisfied;
+        NegotiationOutcome noted = NegotiationOutcome::Satisfied;
         for (const CapabilityRequirement& requirement : rule.capability_requirements) {
           const NegotiationOutcome outcome =
               negotiate_capability(requirement, input.capabilities, input.capability_catalog);
-          if (outcome == NegotiationOutcome::Satisfied) {
-            view.capability_outcome = NegotiationOutcome::Satisfied;
-            continue;
-          }
-          if (view.capability_outcome == NegotiationOutcome::Satisfied) view.capability_outcome = outcome;
+          if (outcome == NegotiationOutcome::Satisfied) continue;
           const std::string description =
               std::string(requirement.capability) + " >= " + requirement.min_version.to_string() +
               " (" + negotiation_outcome_name(outcome) + ")";
           view.capability_detail =
               view.capability_detail.empty() ? description : view.capability_detail + "; " + description;
-          if (requirement.optional) continue;  // recorded, but not blocking
+          if (requirement.optional) {  // recorded, but not blocking
+            if (noted == NegotiationOutcome::Satisfied) noted = outcome;
+            continue;
+          }
           if (outcome == NegotiationOutcome::UnsupportedCapability ||
               outcome == NegotiationOutcome::VersionMismatch) {
+            if (!incompatible) refusing = outcome;
             incompatible = true;
           } else {
+            if (!deferred) deferring = outcome;
             deferred = true;
           }
         }
+        view.capability_outcome = incompatible ? refusing : (deferred ? deferring : noted);
         if (incompatible) {
           view.blocked_state = EntryState::Incompatible;
           view.reason_code = reasons::kCapabilityUnsatisfied;
@@ -690,10 +783,15 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
           const StalenessPolicy effective =
               rule.staleness.mode == StalenessPolicy::Mode::AllowLastKnownValid ? rule.staleness
                                                                                 : bundle.staleness;
-          Millis age = input.now.ms - input.last_contact_at.ms;
-          if (age < 0) age = 0;
+          // Unsigned distance: the difference of two distant instants does not fit a signed value.
+          const std::uint64_t age =
+              input.last_contact_at.ms >= input.now.ms
+                  ? 0u
+                  : static_cast<std::uint64_t>(input.now.ms) -
+                        static_cast<std::uint64_t>(input.last_contact_at.ms);
           if (effective.mode == StalenessPolicy::Mode::AllowLastKnownValid &&
-              age <= effective.max_staleness_ms) {
+              effective.max_staleness_ms >= 0 &&
+              age <= static_cast<std::uint64_t>(effective.max_staleness_ms)) {
             view.usable = true;
             view.last_known_valid = true;
             view.reason_code = reasons::kPolicyLastKnownValid;
@@ -714,14 +812,14 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
 
       const std::size_t index = views.size();
       views.push_back(std::move(view));
-      by_key[views[index].rule->key()].push_back(index);
+      by_key[SubjectKey{views[index].rule->domain, views[index].rule->subject}].push_back(index);
     }
   }
 
   // ---- 3. Resolve each subject ----------------------------------------------------------
-  std::map<std::string, std::size_t> entry_index;
-  std::map<std::string, const Rule*> governing_rule;
-  std::map<std::string, OverridePermission> governing_permission;
+  std::map<SubjectKey, std::size_t> entry_index;
+  std::map<SubjectKey, const Rule*> governing_rule;
+  std::map<SubjectKey, OverridePermission> governing_permission;
   // Value-typed binding records: the agreeing tier is read after the per-subject views are gone,
   // so it must not hold pointers into them.
   struct TierBinding {
@@ -730,7 +828,7 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     Generation generation;
     Digest bundle_digest;
   };
-  std::map<std::string, std::vector<TierBinding>> governing_tier;
+  std::map<SubjectKey, std::vector<TierBinding>> governing_tier;
   std::vector<Receipt> receipts = std::move(superseded_receipts);
   const auto make_receipt = [&](const RuleView* view, ReceiptKind kind, const std::string& reason_code,
                                 const std::string& detail) {
@@ -743,13 +841,21 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     receipt.local_generation = view->local ? view->bundle->global_generation : Generation{};
     receipt.kind = kind;
     receipt.reason_code = reason_code;
-    receipt.detail = detail;
+    receipt.detail = bounded_detail(detail);
     receipt.rule = view->rule->id;
     receipt.rule_digest = view->rule_digest;
     receipt.bundle_digest = view->bundle_digest;
     receipt.at = input.now;
     receipts.push_back(std::move(receipt));
   };
+  const auto name_source = [](EffectiveEntry& entry, const RuleView& view) {
+    entry.source_rule = view.rule->id;
+    entry.source_bundle = view.bundle->id;
+    entry.source_generation = view.bundle->global_generation;
+    entry.source_rule_digest = view.rule_digest;
+    entry.source_bundle_digest = view.bundle_digest;
+  };
+  std::set<ReceiptId> conflict_receipts;
 
   for (const auto& group : by_key) {
     std::vector<RuleView> group_views;
@@ -762,19 +868,21 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     entry.effective_class = resolution.rule_class;
     entry.reason_code = resolution.reason_code;
     entry.detail = resolution.detail;
-    entry.capability_outcome = resolution.winner != nullptr ? resolution.winner->capability_outcome
-                                                            : group_views.front().capability_outcome;
-    entry.capability_detail = resolution.winner != nullptr ? resolution.winner->capability_detail
-                                                           : group_views.front().capability_detail;
+    // The view the state was decided by: the winner, or the first rule that could not be used.
+    const RuleView& deciding = resolution.winner != nullptr ? *resolution.winner
+                               : !resolution.participants.empty() ? *resolution.participants.front()
+                                                                  : group_views.front();
+    entry.capability_outcome = deciding.capability_outcome;
+    entry.capability_detail = deciding.capability_detail;
+    if (resolution.winner == nullptr && resolution.state != EntryState::Conflicted) {
+      // Policy that may not be used is still held: the entry names it and carries no value.
+      name_source(entry, deciding);
+    }
 
     if (resolution.winner != nullptr) {
       const RuleView& winner = *resolution.winner;
       entry.value = winner.rule->value;
-      entry.source_rule = winner.rule->id;
-      entry.source_bundle = winner.bundle->id;
-      entry.source_generation = winner.bundle->global_generation;
-      entry.source_rule_digest = winner.rule_digest;
-      entry.source_bundle_digest = winner.bundle_digest;
+      name_source(entry, winner);
       governing_rule[group.first] = winner.rule;
       governing_permission[group.first] = resolution.permission;
       std::vector<TierBinding> tier;
@@ -867,6 +975,11 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
       receipt.reason_code = policy.conflicts.back().reason_code;
       receipt.detail = policy.conflicts.back().detail;
       receipt.at = input.now;
+      // A receipt identity belongs to one decision. A further conflict between the same bundles
+      // states the same facts, so it names its conflict record.
+      if (!conflict_receipts.insert(derive_receipt_id(receipt)).second) {
+        receipt.detail += " (conflict " + policy.conflicts.back().id.to_string() + ")";
+      }
       receipts.push_back(std::move(receipt));
     }
 
@@ -890,6 +1003,11 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
       std::sort(conflict.bundles.begin(), conflict.bundles.end());
       conflict.bundles.erase(std::unique(conflict.bundles.begin(), conflict.bundles.end()),
                              conflict.bundles.end());
+      if (policy.conflicts.size() >= input.max_conflicts) {
+        return Result<EffectivePolicy>::failure(
+            ErrorCode::TooLarge, "compilation produced more conflicts than the configured budget",
+            std::to_string(policy.conflicts.size()));
+      }
       auto sealed = seal_conflict(conflict);
       if (!sealed.ok()) return Result<EffectivePolicy>::failure(sealed.error);
       entry.conflict = conflict.id;
@@ -946,11 +1064,16 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     if (record.local_generation > policy.local_generation) policy.local_generation = record.local_generation;
     overrides.push_back(&record);
   }
-  std::sort(overrides.begin(), overrides.end(),
-            [](const LocalOverride* a, const LocalOverride* b) { return a->id < b->id; });
+  // The newest local decision about a subject is judged first: the later local generation, then the
+  // later creation its author recorded. Identity only separates what is left.
+  std::sort(overrides.begin(), overrides.end(), [](const LocalOverride* a, const LocalOverride* b) {
+    if (a->local_generation != b->local_generation) return b->local_generation < a->local_generation;
+    if (a->created_at != b->created_at) return b->created_at < a->created_at;
+    return a->id < b->id;
+  });
 
   for (const LocalOverride* record : overrides) {
-    const std::string key = record->key();
+    const SubjectKey key{record->domain, record->subject};
     Receipt receipt;
     receipt.federation = input.federation;
     receipt.member = input.member;
@@ -979,10 +1102,12 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
     }
     EffectiveEntry& entry = policy.entries[found->second];
     const auto governing = governing_rule.find(key);
-    if (governing == governing_rule.end() || entry.state != EntryState::Active ||
+    // Last-known-valid policy binds during a partition, and overrides never needed the federation.
+    if (governing == governing_rule.end() ||
+        (entry.state != EntryState::Active && entry.state != EntryState::LastKnownValid) ||
         entry.effective_class != RuleClass::Mandatory) {
       refuse(reasons::kOverrideNotApplicable,
-             entry.state == EntryState::Active
+             entry.state == EntryState::Active || entry.state == EntryState::LastKnownValid
                  ? "only mandatory policy can be overridden, and the governing policy is " +
                        std::string(rule_class_name(entry.effective_class))
                  : "governing policy is not active, so no override base exists: " +
@@ -1033,13 +1158,13 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
              "mandatory delegated policy forbids local override of this subject");
       continue;
     }
+    const RuleScope site_scope = RuleScope::for_sites({input.site});
     if (effective_permission == OverridePermission::AllowedWithAuthority) {
       if (input.authority == nullptr) {
         refuse(reasons::kOverrideUnauthorized,
                "override requires delegated override authority and no authority ledger is available");
         continue;
       }
-      const RuleScope site_scope = RuleScope::for_sites({input.site});
       const AuthorityDecision decision = input.authority->evaluate(
           input.member, AuthorityAction::OverridePolicy, site_scope, entry.domain, input.now,
           input.membership);
@@ -1049,7 +1174,12 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
                    authority_outcome_name(decision.outcome));
         continue;
       }
-      if (record->authority.is_nil() || record->authority != decision.grant) {
+      // The member may hold several valid grants: the one the override cites is judged, not the
+      // one the ledger happens to find first.
+      if (record->authority.is_nil() ||
+          (record->authority != decision.grant &&
+           judge_cited_grant(*input.authority, record->authority, input.member, site_scope, entry.domain,
+                             input.now, input.membership) != AuthorityOutcome::Granted)) {
         refuse(reasons::kOverrideUnauthorized,
                "override does not name the delegated override authority it used");
         continue;
@@ -1068,6 +1198,13 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
         refuse(reasons::kOverrideUnauthorized,
                std::string("cited override authority is not valid: ") +
                    authority_outcome_name(decision.outcome));
+        continue;
+      }
+      const AuthorityOutcome cited = judge_cited_grant(*input.authority, record->authority, input.member,
+                                                       site_scope, entry.domain, input.now, input.membership);
+      if (cited != AuthorityOutcome::Granted) {
+        refuse(reasons::kOverrideUnauthorized,
+               std::string("cited override authority is not valid: ") + authority_outcome_name(cited));
         continue;
       }
     }
@@ -1113,9 +1250,11 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
             });
   std::sort(receipts.begin(), receipts.end(), [](const Receipt& a, const Receipt& b) {
     const auto a_key = std::make_tuple(static_cast<std::uint8_t>(a.kind), a.bundle.to_string(),
-                                       a.rule.to_string(), a.reason_code, a.detail);
+                                       a.rule.to_string(), a.reason_code, a.detail,
+                                       a.override_id.to_string());
     const auto b_key = std::make_tuple(static_cast<std::uint8_t>(b.kind), b.bundle.to_string(),
-                                       b.rule.to_string(), b.reason_code, b.detail);
+                                       b.rule.to_string(), b.reason_code, b.detail,
+                                       b.override_id.to_string());
     return a_key < b_key;
   });
   std::uint64_t sequence = 0;
@@ -1136,13 +1275,15 @@ Result<EffectivePolicy> compile_effective_policy(const EffectivePolicyInput& inp
 namespace gpf {
 namespace {
 
-NegotiationOutcome negotiation_outcome_from_name(std::string_view name, NegotiationOutcome fallback) {
-  if (name == "satisfied") return NegotiationOutcome::Satisfied;
-  if (name == "unsupported") return NegotiationOutcome::UnsupportedCapability;
-  if (name == "unknown") return NegotiationOutcome::UnknownCapability;
-  if (name == "version-mismatch") return NegotiationOutcome::VersionMismatch;
-  if (name == "catalog-stale") return NegotiationOutcome::CatalogStale;
-  return fallback;
+Result<NegotiationOutcome> negotiation_outcome_from_name(std::string_view name) {
+  for (const NegotiationOutcome outcome :
+       {NegotiationOutcome::Satisfied, NegotiationOutcome::UnsupportedCapability,
+        NegotiationOutcome::UnknownCapability, NegotiationOutcome::VersionMismatch,
+        NegotiationOutcome::CatalogStale}) {
+    if (name == negotiation_outcome_name(outcome)) return Result<NegotiationOutcome>::success(outcome);
+  }
+  return Result<NegotiationOutcome>::failure(ErrorCode::MalformedInput, "unknown capability outcome",
+                                             escape_preview(name));
 }
 
 Result<Id128> id128_from_json(const JsonValue& value, const char* key, const char* prefix) {
@@ -1159,18 +1300,21 @@ Result<Id128> id128_from_json(const JsonValue& value, const char* key, const cha
 }  // namespace
 
 Status validate_effective_policy(const EffectivePolicy& policy) {
-  std::string previous;
+  const EffectiveEntry* previous = nullptr;
   for (const EffectiveEntry& entry : policy.entries) {
     if (!is_valid_identifier(entry.domain) || !is_valid_identifier(entry.subject)) {
       return Status::failure(ErrorCode::InvalidArgument, "effective entry names an invalid subject",
                              entry.domain + "/" + entry.subject);
     }
     const std::string key = entry.domain + "/" + entry.subject;
-    if (!previous.empty() && key <= previous) {
+    // Domain first, then subject, as the compiler orders them: in a joined text "power-aux/x"
+    // would come before "power/x".
+    if (previous != nullptr && (entry.domain < previous->domain ||
+                                (entry.domain == previous->domain && entry.subject <= previous->subject))) {
       return Status::failure(ErrorCode::InvalidArgument,
                              "effective policy entries are not in canonical order", key);
     }
-    previous = key;
+    previous = &entry;
     if (entry_state_is_binding(entry.state) && entry.source_rule.is_nil()) {
       return Status::failure(ErrorCode::InvalidArgument,
                              "binding effective entry has no source rule", key);
@@ -1548,8 +1692,9 @@ Result<EffectiveEntry> entry_from_json(const JsonValue& value) {
   entry.conflict.value = *conflict;
   auto capability_outcome = value.require_string("capability_outcome");
   if (!capability_outcome) return Result<EffectiveEntry>::failure(capability_outcome.error);
-  entry.capability_outcome =
-      negotiation_outcome_from_name(*capability_outcome, NegotiationOutcome::Satisfied);
+  auto parsed_outcome = negotiation_outcome_from_name(*capability_outcome);
+  if (!parsed_outcome) return Result<EffectiveEntry>::failure(parsed_outcome.error);
+  entry.capability_outcome = *parsed_outcome;
   auto capability_detail = value.require_string("capability_detail");
   if (!capability_detail) return Result<EffectiveEntry>::failure(capability_detail.error);
   entry.capability_detail = *capability_detail;

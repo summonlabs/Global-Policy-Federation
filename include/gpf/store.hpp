@@ -6,6 +6,7 @@
 //   MANIFEST                    identity, epoch, active snapshot and write-ahead log
 //   snapshot-<sequence>.gpf     sealed snapshot of replayed state (JSON with its own digest)
 //   wal-<sequence>.log          framed, checksummed write-ahead log
+//   LOCK                        empty; held while one handle opens, appends or compacts
 //
 // Commit protocol for every state change:
 //   validate -> append record -> flush to stable storage -> update in-memory sequence
@@ -100,6 +101,11 @@ struct StoreOpenOptions {
   StoreIdentity identity;  // used when the store is created; persisted identity wins afterwards
   bool create_if_missing{true};
   std::uint64_t max_log_bytes{limits::kMaxWalBytes};
+  // Inspection: reads the manifest, the snapshot and the log and changes nothing. The epoch and the
+  // reopen count stay, a torn tail is reported but not cut off, a missing store is not created, and
+  // the store takes no append and no compaction. RecoveryReport::writable still says whether a
+  // normal open would be writable.
+  bool read_only{false};
 };
 
 class DurableStore {
@@ -129,6 +135,9 @@ class DurableStore {
 
   std::vector<StoreRecord> records() const;
 
+  // The payload of the active snapshot, empty when there is none. records() continues after it.
+  std::string snapshot_payload() const;
+
   // Publishes a snapshot of exactly the state covered by the current sequence and rotates the log.
   Status compact(std::string snapshot_payload, Timestamp at);
 
@@ -140,6 +149,12 @@ class DurableStore {
   // Confirms that this instance still owns the store: another process may have reopened it, which
   // advances the persisted epoch and fences every older writer.
   Status verify_ownership_locked() const;
+  // Confirms that the log ends where the last committed record ends. What a failed append left
+  // behind it is cut off, so that no record is ever written behind half of another one.
+  Status settle_log_locked();
+  // Removes what a crash between two steps of a compaction left behind: files the manifest does not
+  // name and whose content the active snapshot and log hold.
+  void remove_leftovers();
   Status publish_manifest(std::uint64_t snapshot_sequence, const std::string& snapshot_name,
                           const std::string& wal_name, Timestamp at);
   Status load_manifest(const std::string& text);
@@ -164,6 +179,8 @@ class DurableStore {
   std::uint64_t log_records_{0};
   bool open_{false};
   bool writable_{true};
+  bool read_only_{false};
+  bool append_failed_{false};
   Status load_failure_{};
   mutable std::mutex mutex_;
 };
@@ -208,6 +225,10 @@ Status apply_record(PersistedSiteState& state, const StoreRecord& record, bool& 
 // Replays a whole log into fresh state. Any record that cannot be applied stops the replay.
 Result<PersistedSiteState> replay_records(const StoreIdentity& identity,
                                           const std::vector<StoreRecord>& records);
+
+// The whole state of an open store: the site state its snapshot holds, then every record of the
+// log. replay_records alone starts from nothing and misses what a compaction moved into the snapshot.
+Result<PersistedSiteState> recover_site_state(const DurableStore& store);
 
 JsonValue site_state_to_json(const PersistedSiteState& state);
 Result<PersistedSiteState> site_state_from_json(const JsonValue& value);

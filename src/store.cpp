@@ -4,7 +4,21 @@
 
 #include <algorithm>
 #include <cstring>
+#include <random>
 #include <set>
+
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace gpf {
 namespace {
@@ -19,6 +33,108 @@ std::string snapshot_file_name(std::uint64_t sequence) {
 }
 
 std::string wal_file_name(std::uint64_t sequence) { return "wal-" + std::to_string(sequence) + ".log"; }
+
+std::string lock_name() { return "LOCK"; }
+
+// The numbers of a store are read back as JSON integers, so the last one is the largest of those.
+constexpr std::uint64_t kLastPersistedNumber = static_cast<std::uint64_t>(INT64_MAX);
+
+// A path for a message. path::string() throws on Windows for a name the code page cannot express.
+std::string path_label(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(text.begin(), text.end());
+}
+
+// True when the name is <prefix><decimal number><suffix>.
+bool numbered_name(std::string_view name, std::string_view prefix, std::string_view suffix,
+                   std::uint64_t& number) {
+  if (name.size() <= prefix.size() + suffix.size()) return false;
+  if (name.substr(0, prefix.size()) != prefix) return false;
+  if (name.substr(name.size() - suffix.size()) != suffix) return false;
+  const std::string_view digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+  if (digits.size() > 19) return false;
+  number = 0;
+  for (const char c : digits) {
+    if (c < '0' || c > '9') return false;
+    number = number * 10 + static_cast<std::uint64_t>(c - '0');
+  }
+  return true;
+}
+
+// One opening, append or compaction at a time in one store directory, across handles and processes.
+// Reading the manifest, deciding by its epoch and writing are one step under this lock. Without it
+// a store could be opened between the epoch check of an older writer and its append: both writers
+// then committed the same sequence number and the store was read-only ever after. The file is empty,
+// earlier releases ignore it, and the system gives the lock back when a process ends.
+class StoreLock {
+ public:
+  enum class Purpose { Inspect, Change };
+
+  StoreLock(const std::filesystem::path& directory, Purpose purpose) {
+    const std::filesystem::path path = directory / lock_name();
+#if defined(_WIN32)
+    const bool change = purpose == Purpose::Change;
+    handle_ = CreateFileW(path.c_str(), change ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                          change ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      // Nobody has written to this store since the lock exists: there is no one to wait for.
+      if (!change && error == ERROR_FILE_NOT_FOUND) return;
+      fail(path, static_cast<long long>(error), error == ERROR_ACCESS_DENIED,
+           error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL);
+      return;
+    }
+    OVERLAPPED range{};
+    if (LockFileEx(handle_, change ? LOCKFILE_EXCLUSIVE_LOCK : 0, 0, 1, 0, &range) == 0) {
+      fail(path, static_cast<long long>(GetLastError()), false, false);
+    }
+#else
+    const bool change = purpose == Purpose::Change;
+    descriptor_ = change ? ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644)
+                         : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (descriptor_ < 0) {
+      if (!change && errno == ENOENT) return;
+      fail(path, errno, errno == EACCES || errno == EPERM || errno == EROFS, errno == ENOSPC);
+      return;
+    }
+    while (::flock(descriptor_, change ? LOCK_EX : LOCK_SH) != 0) {
+      if (errno == EINTR) continue;
+      fail(path, errno, false, false);
+      return;
+    }
+#endif
+  }
+
+  ~StoreLock() {
+#if defined(_WIN32)
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#else
+    if (descriptor_ >= 0) ::close(descriptor_);
+#endif
+  }
+
+  StoreLock(const StoreLock&) = delete;
+  StoreLock& operator=(const StoreLock&) = delete;
+
+  const Status& status() const noexcept { return status_; }
+
+ private:
+  void fail(const std::filesystem::path& path, long long error, bool denied, bool full) {
+    status_ = Status::failure(denied ? ErrorCode::PermissionDenied
+                              : full ? ErrorCode::DiskFull
+                                     : ErrorCode::IoError,
+                              "cannot lock the store directory",
+                              path_label(path) + " (system error " + std::to_string(error) + ")");
+  }
+
+#if defined(_WIN32)
+  HANDLE handle_{INVALID_HANDLE_VALUE};
+#else
+  int descriptor_{-1};
+#endif
+  Status status_{};
+};
 
 void put_u32(std::string& out, std::uint32_t value) {
   for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((value >> (i * 8)) & 0xFFu));
@@ -72,6 +188,12 @@ FrameView inspect_frame(const std::string& bytes, std::size_t offset) {
   view.epoch = Epoch{read_u64(bytes, offset + 14)};
   view.sequence = SequenceNumber{read_u64(bytes, offset + 22)};
   view.at = Timestamp{static_cast<Millis>(read_u64(bytes, offset + 30))};
+  if (view.payload_length == 0 && view.epoch.value == 0 && view.sequence.value == 0) {
+    // No writer has epoch zero and no record has number zero. These are the first bytes of a header
+    // in front of zeros, which is what a crash leaves when the file grew and its data did not arrive.
+    view.header_present = false;
+    return view;
+  }
   if (view.payload_length > limits::kMaxStoreRecordBytes) return view;
   if (bytes.size() < offset + kFrameHeaderSize + view.payload_length) return view;
   view.payload_present = true;
@@ -90,6 +212,21 @@ bool any_valid_frame_after(const std::string& bytes, std::size_t offset) {
     if (view.header_present && view.payload_present && view.checksum_matches) return true;
   }
   return false;
+}
+
+// True when the log holds no record after the given sequence.
+bool log_ends_by(const std::string& bytes, std::uint64_t sequence) {
+  std::size_t offset = 0;
+  while (offset + kFrameHeaderSize <= bytes.size()) {
+    const FrameView view = inspect_frame(bytes, offset);
+    if (!view.header_present || !view.payload_present || !view.checksum_matches) {
+      ++offset;
+      continue;
+    }
+    if (view.sequence.value > sequence) return false;
+    offset += kFrameHeaderSize + view.payload_length;
+  }
+  return true;
 }
 
 Status invalid(std::string message, std::string detail = {}) {
@@ -139,6 +276,14 @@ const char* store_record_kind_name(StoreRecordKind kind) noexcept {
   }
   return "unknown";
 }
+
+namespace {
+
+bool is_known_kind(StoreRecordKind kind) {
+  return std::string_view(store_record_kind_name(kind)) != "unknown";
+}
+
+}  // namespace
 
 Result<StoreRecordKind> store_record_kind_from_name(std::string_view name) {
   for (std::uint8_t raw = 1; raw <= 14; ++raw) {
@@ -192,6 +337,8 @@ DurableStore& DurableStore::operator=(DurableStore&& other) noexcept {
   log_records_ = other.log_records_;
   open_ = other.open_;
   writable_ = other.writable_;
+  read_only_ = other.read_only_;
+  append_failed_ = other.append_failed_;
   load_failure_ = other.load_failure_;
   other.open_ = false;
   other.writable_ = false;
@@ -361,14 +508,22 @@ void DurableStore::walk_log(const std::string& bytes) {
       }
       break;
     }
+    // The length of a damaged record proves nothing, so valid records are looked for right behind
+    // its first byte: one may begin exactly where the damaged record ends, or before that.
     if (!view.payload_present) {
-      report_.outcome = RecoveryOutcome::TornTailDiscarded;
       report_.bytes_discarded = bytes.size() - offset;
-      report_.detail = "final record was not written completely";
+      if (any_valid_frame_after(bytes, offset)) {
+        report_.outcome = RecoveryOutcome::InteriorCorruption;
+        report_.writable = false;
+        report_.detail = "record length does not fit the log and valid records follow; refusing to truncate";
+      } else {
+        report_.outcome = RecoveryOutcome::TornTailDiscarded;
+        report_.detail = "final record was not written completely";
+      }
       break;
     }
     if (!view.checksum_matches) {
-      if (any_valid_frame_after(bytes, offset + kFrameHeaderSize + view.payload_length)) {
+      if (any_valid_frame_after(bytes, offset)) {
         report_.outcome = RecoveryOutcome::InteriorCorruption;
         report_.writable = false;
         report_.bytes_discarded = bytes.size() - offset;
@@ -418,32 +573,73 @@ Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
   DurableStore store;
   store.directory_ = options.directory;
   store.max_log_bytes_ = options.max_log_bytes;
+  store.read_only_ = options.read_only;
+  const bool may_create = options.create_if_missing && !options.read_only;
+  const std::filesystem::path manifest_path = options.directory / manifest_name();
+  const auto missing_store = [&manifest_path] {
+    return Result<DurableStore>::failure(ErrorCode::NotFound, "store manifest does not exist",
+                                         path_label(manifest_path));
+  };
+  const auto ownerless_store = [] {
+    return Result<DurableStore>::failure(
+        ErrorCode::InvalidArgument,
+        "a new store needs the federation, member and site it belongs to");
+  };
+  const bool has_owner = !options.identity.federation.is_nil() && !options.identity.member.is_nil() &&
+                         !options.identity.site.is_nil();
+  // A refusal leaves nothing behind: no directory is made for a store that will not be created.
+  if (!platform::path_exists(options.directory)) {
+    if (!may_create) return missing_store();
+    if (!has_owner) return ownerless_store();
+  }
   auto directory_status = platform::ensure_directory(options.directory);
   if (!directory_status.ok()) return Result<DurableStore>::failure(directory_status.error);
   if (!platform::is_within_directory(options.directory, options.directory)) {
     return Result<DurableStore>::failure(ErrorCode::InvalidArgument,
-                                         "store directory is not addressable", options.directory.string());
+                                         "store directory is not addressable",
+                                         path_label(options.directory));
+  }
+  if (!platform::path_exists(manifest_path) &&
+      !platform::path_exists(options.directory / lock_name())) {
+    if (!may_create) return missing_store();
+    if (!has_owner) return ownerless_store();
   }
 
-  const std::filesystem::path manifest_path = options.directory / manifest_name();
+  const StoreLock lock(options.directory,
+                       options.read_only ? StoreLock::Purpose::Inspect : StoreLock::Purpose::Change);
+  if (options.read_only && !lock.status().ok()) return Result<DurableStore>::failure(lock.status().error);
   const bool manifest_exists = platform::path_exists(manifest_path);
   const Timestamp now = options.identity.created_at.ms == 0 ? Timestamp{platform::system_now_millis()}
                                                             : options.identity.created_at;
   if (!manifest_exists) {
-    if (!options.create_if_missing) {
-      return Result<DurableStore>::failure(ErrorCode::NotFound, "store manifest does not exist",
-                                           manifest_path.string());
+    if (!may_create) return missing_store();
+    if (!has_owner) return ownerless_store();
+    if (!lock.status().ok()) return Result<DurableStore>::failure(lock.status().error);
+    // A log or a snapshot without a manifest is a damaged store, not a missing one. A new store in
+    // its place wrote its first record behind the old ones and could not be written to after that.
+    auto files = platform::list_regular_files(options.directory);
+    if (!files) return Result<DurableStore>::failure(files.error);
+    for (const std::string& name : *files) {
+      std::uint64_t number = 0;
+      bool holds_state = numbered_name(name, "snapshot-", ".gpf", number);
+      if (numbered_name(name, "wal-", ".log", number)) {
+        const auto size = platform::file_size(options.directory / name);
+        holds_state = !size.ok() || *size != 0;
+      }
+      if (holds_state) {
+        return Result<DurableStore>::failure(
+            ErrorCode::IntegrityFailure,
+            "the store manifest is missing while the state it described is still there", name);
+      }
     }
-    IdGenerator generator(static_cast<std::uint64_t>(platform::system_now_millis()));
     store.identity_ = options.identity;
     if (store.identity_.id.is_nil()) {
+      // The clock alone gave two stores created in the same millisecond one identity.
+      std::random_device entropy;
+      const std::uint64_t drawn =
+          (static_cast<std::uint64_t>(entropy()) << 32) | static_cast<std::uint64_t>(entropy());
+      IdGenerator generator(static_cast<std::uint64_t>(platform::system_now_millis()) ^ drawn);
       store.identity_.id.value = generator.next();
-    }
-    if (store.identity_.federation.is_nil() || store.identity_.member.is_nil() ||
-        store.identity_.site.is_nil()) {
-      return Result<DurableStore>::failure(
-          ErrorCode::InvalidArgument,
-          "a new store needs the federation, member and site it belongs to");
     }
     store.identity_.created_at = now;
     store.identity_.format_version = kStoreFormatVersion;
@@ -476,10 +672,33 @@ Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
       return Result<DurableStore>::failure(log.error);
     }
     store.report_.outcome = RecoveryOutcome::Clean;
+    const std::uint64_t committed = store.last_sequence_.value;
     store.last_sequence_ = SequenceNumber{store.snapshot_sequence_};
     store.walk_log(*log);
-    if (store.report_.outcome == RecoveryOutcome::TornTailDiscarded && store.report_.writable) {
-      const std::uint64_t keep = static_cast<std::uint64_t>(log->size()) - store.report_.bytes_discarded;
+    if (store.report_.writable && store.last_sequence_.value < committed) {
+      // The manifest was published after these records were flushed: they were written completely,
+      // so neither a clean log nor a torn tail explains that they are gone.
+      store.report_.outcome = RecoveryOutcome::InteriorCorruption;
+      store.report_.writable = false;
+      store.report_.detail = "log ends at record " + std::to_string(store.last_sequence_.value) +
+                             " while the manifest counts " + std::to_string(committed) +
+                             " committed records";
+    }
+    if (store.report_.writable && !options.read_only) {
+      // Everything that can refuse this open is asked before the first byte changes.
+      if (!lock.status().ok()) return Result<DurableStore>::failure(lock.status().error);
+      if (store.epoch_.value >= kLastPersistedNumber) {
+        return Result<DurableStore>::failure(ErrorCode::Overflow, "store epoch is exhausted",
+                                             std::to_string(store.epoch_.value));
+      }
+    }
+    const std::uint64_t keep = static_cast<std::uint64_t>(log->size()) - store.report_.bytes_discarded;
+    if (store.report_.outcome == RecoveryOutcome::TornTailDiscarded && options.read_only) {
+      store.report_.notes.push_back(std::to_string(store.report_.bytes_discarded) +
+                                    " trailing bytes are not a complete record; a writable open would "
+                                    "discard them and truncate the log to " +
+                                    std::to_string(keep) + " bytes");
+    } else if (store.report_.outcome == RecoveryOutcome::TornTailDiscarded && store.report_.writable) {
       const Status truncate_status = platform::truncate_file(options.directory / store.wal_name_, keep);
       if (!truncate_status.ok()) return Result<DurableStore>::failure(truncate_status.error);
       store.report_.notes.push_back("discarded " + std::to_string(store.report_.bytes_discarded) +
@@ -495,17 +714,19 @@ Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
     }
   }
 
+  if (options.read_only) store.writable_ = false;
   if (store.writable_) {
     // Fencing barrier: every open advances the epoch, so writers from a previous incarnation are
     // refused instead of publishing into a state they no longer own.
     auto next_epoch = store.epoch_.next();
     if (!next_epoch) return Result<DurableStore>::failure(next_epoch.error);
     store.epoch_ = *next_epoch;
-    ++store.reopen_count_;
+    if (store.reopen_count_ < kLastPersistedNumber) ++store.reopen_count_;
     const Status manifest_status =
         store.publish_manifest(store.snapshot_sequence_, store.snapshot_name_.string(),
                                store.wal_name_.string(), Timestamp{platform::system_now_millis()});
     if (!manifest_status.ok()) return Result<DurableStore>::failure(manifest_status.error);
+    store.remove_leftovers();
   }
   store.report_.opened_epoch = store.epoch_;
   store.report_.last_sequence = store.last_sequence_;
@@ -513,6 +734,33 @@ Result<DurableStore> DurableStore::open(const StoreOpenOptions& options) {
   store.open_ = true;
   return Result<DurableStore>::success(std::move(store));
 }
+
+void DurableStore::remove_leftovers() {
+  const auto files = platform::list_regular_files(directory_);
+  if (!files.ok()) return;
+  const std::string active_snapshot = path_label(snapshot_name_);
+  const std::string active_wal = path_label(wal_name_);
+  for (const std::string& name : *files.value) {
+    std::uint64_t number = 0;
+    bool leftover = false;
+    if (name.size() > 4 && name.substr(name.size() - 4) == ".tmp") {
+      // A file that never got its name. Its writer held the lock this open holds now.
+      leftover = name.rfind(manifest_name() + ".", 0) == 0 || name.rfind("snapshot-", 0) == 0 ||
+                 name.rfind("wal-", 0) == 0;
+    } else if (numbered_name(name, "snapshot-", ".gpf", number)) {
+      leftover = name != active_snapshot && number <= last_sequence_.value;
+    } else if (numbered_name(name, "wal-", ".log", number) && name != active_wal) {
+      const auto log = platform::read_file(directory_ / name, max_log_bytes_);
+      leftover = log.ok() && log_ends_by(*log.value, snapshot_sequence_);
+    }
+    if (!leftover) continue;
+    const Status removed = platform::remove_file_if_present(directory_ / name);
+    report_.notes.push_back(removed.ok()
+                                ? "removed " + name + ", left behind by an interrupted compaction"
+                                : "could not remove leftover " + name + ": " + removed.error.message);
+  }
+}
+
 Status DurableStore::append(Epoch writer_epoch, StoreRecordKind kind, std::string payload, Timestamp at) {
   std::lock_guard<std::mutex> lock(mutex_);
   return append_locked(writer_epoch, kind, payload, at);
@@ -538,12 +786,47 @@ Status DurableStore::verify_ownership_locked() const {
                            "store epoch " + std::to_string(*epoch) + ", writer epoch " +
                                std::to_string(epoch_.value));
   }
+  // The same epoch in another store, or beside another log, is not this writer's epoch: a record
+  // would be confirmed and then be in a log nobody reads, or in the history of another store.
+  auto store_id = parsed->require_string("store_id");
+  if (!store_id) return Status::failure(store_id.error);
+  if (*store_id != identity_.id.to_string()) {
+    return Status::failure(ErrorCode::Fenced, "another store is in the place of the one this writer opened",
+                           *store_id);
+  }
+  auto wal = parsed->require_string("wal");
+  if (!wal) return Status::failure(wal.error);
+  if (*wal != path_label(wal_name_)) {
+    return Status::failure(ErrorCode::Fenced,
+                           "the manifest names another log than this writer's; reopen the store",
+                           escape_preview(*wal));
+  }
   return Status::success();
+}
+
+Status DurableStore::settle_log_locked() {
+  const auto size = platform::file_size(directory_ / wal_name_);
+  if (!size.ok()) return Status::failure(size.error);
+  if (*size.value == log_bytes_) {
+    append_failed_ = false;
+    return Status::success();
+  }
+  if (!append_failed_ || *size.value < log_bytes_) {
+    return Status::failure(ErrorCode::IntegrityFailure,
+                           "the write-ahead log is not what this writer left; refusing to append to it",
+                           std::to_string(*size.value) + " bytes, committed " + std::to_string(log_bytes_));
+  }
+  const Status truncated = platform::truncate_file(directory_ / wal_name_, log_bytes_);
+  if (truncated.ok()) append_failed_ = false;
+  return truncated;
 }
 
 Status DurableStore::append_locked(Epoch writer_epoch, StoreRecordKind kind,
                                    const std::string& payload, Timestamp at) {
   if (!open_) return Status::failure(ErrorCode::InvalidState, "store is not open");
+  if (read_only_) {
+    return Status::failure(ErrorCode::InvalidState, "store was opened for inspection only");
+  }
   if (!writable_) {
     return Status::failure(ErrorCode::InteriorCorruption,
                            "store is read-only because its log contains interior corruption",
@@ -559,8 +842,28 @@ Status DurableStore::append_locked(Epoch writer_epoch, StoreRecordKind kind,
     return Status::failure(ErrorCode::TooLarge, "record payload exceeds the record limit",
                            std::to_string(payload.size()));
   }
+  if (!is_known_kind(kind)) {
+    return Status::failure(ErrorCode::InvalidArgument, "unknown store record kind",
+                           std::to_string(static_cast<unsigned>(kind)));
+  }
+  // Replay parses every payload, under bounds of its own. One it refuses would be confirmed here
+  // and then stop every later replay of the store.
+  const auto readable = JsonValue::parse(payload);
+  if (!readable.ok()) {
+    const bool oversized = readable.error.code == ErrorCode::TooLarge ||
+                           readable.error.code == ErrorCode::LimitExceeded;
+    return Status::failure(oversized ? ErrorCode::TooLarge : readable.error.code,
+                           "record payload could not be read back: " + readable.error.message,
+                           readable.error.detail);
+  }
+  const StoreLock lock(directory_, StoreLock::Purpose::Change);
+  if (!lock.status().ok()) return lock.status();
   const Status ownership = verify_ownership_locked();
   if (!ownership.ok()) return ownership;
+  if (last_sequence_.value >= kLastPersistedNumber) {
+    return Status::failure(ErrorCode::Overflow, "store sequence is exhausted",
+                           std::to_string(last_sequence_.value));
+  }
   auto next = last_sequence_.next();
   if (!next) return Status::failure(next.error);
 
@@ -587,8 +890,17 @@ Status DurableStore::append_locked(Epoch writer_epoch, StoreRecordKind kind,
                                " records");
   }
 
+  const Status settled = settle_log_locked();
+  if (!settled.ok()) return settled;
   const Status status = platform::append_file_durable(directory_ / wal_name_, frame);
-  if (!status.ok()) return status;
+  if (!status.ok()) {
+    // The record is not committed, and its bytes may be there in part or whole. If they cannot be
+    // cut off now, the next append does it before it writes.
+    append_failed_ = true;
+    const Status cut = settle_log_locked();
+    (void)cut;
+    return status;
+  }
   log_bytes_ += frame.size();
   ++log_records_;
 
@@ -609,9 +921,17 @@ std::vector<StoreRecord> DurableStore::records() const {
   return records_;
 }
 
+std::string DurableStore::snapshot_payload() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return snapshot_payload_;
+}
+
 Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!open_) return Status::failure(ErrorCode::InvalidState, "store is not open");
+  if (read_only_) {
+    return Status::failure(ErrorCode::InvalidState, "store was opened for inspection only");
+  }
   if (!writable_) {
     return Status::failure(ErrorCode::InteriorCorruption,
                            "refusing to compact a store with interior corruption", report_.detail);
@@ -625,6 +945,8 @@ Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
     return Status::failure(ErrorCode::TooLarge, "snapshot payload exceeds the limit",
                            std::to_string(snapshot_payload.size()));
   }
+  const StoreLock directory_lock(directory_, StoreLock::Purpose::Change);
+  if (!directory_lock.status().ok()) return directory_lock.status();
   const Status ownership = verify_ownership_locked();
   if (!ownership.ok()) return ownership;
   const std::uint64_t covered_sequence = last_sequence_.value;
@@ -639,12 +961,32 @@ Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
       {"digest", JsonValue::text(digest_of(snapshot_payload).to_hex())},
       {"payload", JsonValue::text(snapshot_payload)},
   });
-  const Status write_status = platform::write_file_atomic(directory_ / new_snapshot, snapshot.dump(true));
+  const std::string snapshot_text = snapshot.dump(true);
+  // The log goes away with this publication, so the snapshot is read back before it replaces it.
+  const auto read_back = JsonValue::parse(snapshot_text);
+  if (!read_back.ok()) {
+    return Status::failure(read_back.error.code,
+                           "snapshot payload could not be read back: " + read_back.error.message,
+                           read_back.error.detail);
+  }
+  if (snapshot_text.size() > limits::kMaxWireMessageBytes) {
+    return Status::failure(ErrorCode::TooLarge, "snapshot file exceeds the limit",
+                           std::to_string(snapshot_text.size()));
+  }
+  const Status write_status = platform::write_file_atomic(directory_ / new_snapshot, snapshot_text);
   if (!write_status.ok()) return write_status;
 
   // The new log exists and is durable before the manifest points at it.
   const Status wal_status = platform::append_file_durable(directory_ / new_wal, std::string_view());
   if (!wal_status.ok()) return wal_status;
+  // A new log is empty. What stands in a file of that name is no record of this store: the rest of a
+  // failed append, or the log of a history that a restored manifest went back behind.
+  const auto new_size = platform::file_size(directory_ / new_wal);
+  if (!new_size.ok()) return Status::failure(new_size.error);
+  if (*new_size.value != 0) {
+    const Status emptied = platform::truncate_file(directory_ / new_wal, 0);
+    if (!emptied.ok()) return emptied;
+  }
 
   const std::filesystem::path previous_wal = wal_name_;
   const std::filesystem::path previous_snapshot = snapshot_name_;
@@ -660,6 +1002,7 @@ Status DurableStore::compact(std::string snapshot_payload, Timestamp at) {
   records_.clear();
   log_bytes_ = 0;
   log_records_ = 0;
+  append_failed_ = false;
   report_.notes.push_back("compacted state through sequence " + std::to_string(covered_sequence));
 
   // Superseded files are removed only after the manifest that replaces them is durable.
@@ -773,6 +1116,10 @@ Status apply_record(PersistedSiteState& state, const StoreRecord& record, bool& 
   }
   const Status sequence_status = require_next_sequence(state, record);
   if (!sequence_status.ok()) return sequence_status;
+  if (!is_known_kind(record.kind)) {
+    return Status::failure(ErrorCode::UnsupportedFormat, "log holds a record of an unknown kind",
+                           std::to_string(static_cast<unsigned>(record.kind)));
+  }
   auto payload = parse_payload(record);
   if (!payload) return Status::failure(payload.error);
 
@@ -831,9 +1178,9 @@ Status apply_record(PersistedSiteState& state, const StoreRecord& record, bool& 
       if (payload->contains("contact_at")) {
         auto contact = payload->require_int("contact_at");
         if (!contact) return Status::failure(contact.error);
-        if (*contact > state.last_federation_contact.ms) {
-          state.last_federation_contact = Timestamp{*contact};
-        }
+        // The last activation says when contact was verified last; zero says nothing. Taking the
+        // largest kept a contact from a clock that ran ahead, and policy then never went stale.
+        if (*contact != 0) state.last_federation_contact = Timestamp{*contact};
       }
       break;
     }
@@ -878,7 +1225,9 @@ Status apply_record(PersistedSiteState& state, const StoreRecord& record, bool& 
           return Status::success();
         }
       }
-      const SequenceNumber next = SequenceNumber{receipt->sequence.value + 1};
+      // The last number stays the last: the one after it could not be read back from a snapshot.
+      const SequenceNumber next =
+          SequenceNumber{std::min(receipt->sequence.value, kLastPersistedNumber - 1) + 1};
       if (next > state.next_receipt_sequence) state.next_receipt_sequence = next;
       state.receipts.push_back(std::move(*receipt.value));
       break;
@@ -986,6 +1335,27 @@ Result<PersistedSiteState> replay_records(const StoreIdentity& identity,
     }
   }
   return Result<PersistedSiteState>::success(std::move(state));
+}
+
+Result<PersistedSiteState> recover_site_state(const DurableStore& store) {
+  const std::string payload = store.snapshot_payload();
+  if (payload.empty()) return replay_records(store.identity(), store.records());
+  auto parsed = JsonValue::parse(payload);
+  if (!parsed) return Result<PersistedSiteState>::failure(parsed.error);
+  auto state = site_state_from_json(*parsed);
+  if (!state) return state;
+  if (state->identity.id != store.identity().id) {
+    return Result<PersistedSiteState>::failure(ErrorCode::Divergent,
+                                               "snapshot holds the state of another store",
+                                               state->identity.id.to_string());
+  }
+  state->identity = store.identity();
+  for (const StoreRecord& record : store.records()) {
+    bool applied = false;
+    const Status status = apply_record(*state.value, record, applied);
+    if (!status.ok()) return Result<PersistedSiteState>::failure(status.error);
+  }
+  return state;
 }
 
 JsonValue site_state_to_json(const PersistedSiteState& state) {

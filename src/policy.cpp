@@ -9,6 +9,9 @@ namespace {
 
 constexpr Millis kMaxStalenessMs = 365ll * 24ll * 60ll * 60ll * 1000ll;
 constexpr std::uint32_t kMaxPrecedence = 1000000u;
+// Generations and epochs travel as JSON integers and are read back in the signed range. A value
+// above it would be written as a negative number, which every reader refuses.
+constexpr std::uint64_t kMaxEncodedCounter = static_cast<std::uint64_t>(INT64_MAX);
 
 Status invalid(std::string message, std::string detail = {}) {
   return Status::failure(ErrorCode::InvalidArgument, std::move(message), std::move(detail));
@@ -105,6 +108,59 @@ std::vector<CapabilityRequirement> sorted_requirements(const std::vector<Capabil
   return out;
 }
 
+Digest compatibility_digest_over(const PolicyBundle& bundle,
+                                 const std::vector<CapabilityRequirement>& sorted) {
+  CanonicalWriter writer;
+  writer.tag("gpf.bundle.compatibility.v1");
+  writer.str(bundle.required_runtime.to_string());
+  writer.u64(bundle.capability_catalog_generation.value);
+
+  std::vector<CapabilityRequirement> requirements = sorted;
+  requirements.erase(std::unique(requirements.begin(), requirements.end()), requirements.end());
+  writer.u64(static_cast<std::uint64_t>(requirements.size()));
+  for (const auto& requirement : requirements) {
+    writer.str(requirement.capability);
+    write_version(writer, requirement.min_version);
+    writer.boolean(requirement.optional);
+  }
+  std::vector<std::string> surface;
+  for (const Rule& rule : bundle.rules) {
+    surface.push_back(rule.domain + "/" + rule.subject + "@" + std::to_string(rule.version.major));
+  }
+  std::sort(surface.begin(), surface.end());
+  surface.erase(std::unique(surface.begin(), surface.end()), surface.end());
+  writer.u64(static_cast<std::uint64_t>(surface.size()));
+  for (const std::string& entry : surface) writer.str(entry);
+  return writer.digest();
+}
+
+bool requirement_name_less(const CapabilityRequirement& a, const CapabilityRequirement& b) {
+  return a.capability < b.capability;
+}
+
+// Version 1.0.0 sorted the requirements of all rules with std::sort by capability name alone, so
+// requirements on one capability with different versions ended up in whatever order the sort of
+// that standard library left them. Bundles it sealed stay readable where it sealed them.
+Digest compatibility_digest_of_release_1_0_0(const PolicyBundle& bundle) {
+  std::vector<CapabilityRequirement> requirements;
+  for (const Rule& rule : bundle.rules) {
+    for (const auto& requirement : rule.capability_requirements) requirements.push_back(requirement);
+  }
+  std::sort(requirements.begin(), requirements.end(), requirement_name_less);
+  return compatibility_digest_over(bundle, requirements);
+}
+
+// The number of values in the JSON form of a bundle, estimated from above.
+std::size_t json_values_at_most(const PolicyBundle& bundle) {
+  std::size_t total = 32 + bundle.scope.members.size() + bundle.scope.sites.size() +
+                      16 * bundle.provenance.size();
+  for (const Rule& rule : bundle.rules) {
+    total += 32 + 4 * rule.capability_requirements.size() + rule.scope.members.size() +
+             rule.scope.sites.size();
+  }
+  return total;
+}
+
 template <class IdType>
 Result<IdType> id_from_json(const JsonValue& value, const char* key) {
   auto text = value.require_string(key);
@@ -161,19 +217,24 @@ Result<SemanticVersion> SemanticVersion::parse(std::string_view text) {
   std::uint32_t* targets[3] = {&out.major, &out.minor, &out.patch};
   for (std::size_t i = 0; i < 3; ++i) {
     const std::string& part = parts[i];
-    if (part.empty() || part.size() > 9) {
+    // Ten digits hold every component to_string() writes.
+    if (part.empty() || part.size() > 10) {
       return Result<SemanticVersion>::failure(ErrorCode::MalformedInput, "version component is invalid",
                                               escape_preview(text));
     }
-    std::uint32_t value = 0;
+    std::uint64_t value = 0;
     for (char c : part) {
       if (c < '0' || c > '9') {
         return Result<SemanticVersion>::failure(ErrorCode::MalformedInput,
                                                 "version component is not numeric", escape_preview(text));
       }
-      value = value * 10u + static_cast<std::uint32_t>(c - '0');
+      value = value * 10u + static_cast<std::uint64_t>(c - '0');
     }
-    *targets[i] = value;
+    if (value > UINT32_MAX) {
+      return Result<SemanticVersion>::failure(ErrorCode::MalformedInput, "version component is invalid",
+                                              escape_preview(text));
+    }
+    *targets[i] = static_cast<std::uint32_t>(value);
   }
   return Result<SemanticVersion>::success(out);
 }
@@ -586,7 +647,16 @@ Status validate_provenance_chain(const std::vector<ProvenanceEntry>& chain) {
     }
     if (entry.member.is_nil()) return invalid("provenance entry has a nil member", std::to_string(i));
     if (entry.generation.is_nil()) return invalid("provenance entry has a nil generation", std::to_string(i));
+    if (entry.generation.value > kMaxEncodedCounter || entry.authority_epoch.value > kMaxEncodedCounter) {
+      return Status::failure(ErrorCode::Overflow,
+                             "provenance generation or epoch exceeds the supported range",
+                             std::to_string(i));
+    }
     if (!is_valid_utf8(entry.note)) return invalid("provenance note is not valid UTF-8", std::to_string(i));
+    if (entry.note.size() > limits::kMaxJsonStringBytes) {
+      return Status::failure(ErrorCode::TooLarge, "provenance note exceeds the length limit",
+                             std::to_string(i));
+    }
     if (entry.previous != expected_previous) {
       return Status::failure(ErrorCode::IntegrityFailure, "provenance chain is broken",
                              "entry " + std::to_string(i));
@@ -633,8 +703,12 @@ Status validate_bundle(const PolicyBundle& bundle) {
   if (bundle.global_generation.is_nil()) {
     return invalid("bundle global generation is nil: authority must be generation-bound");
   }
-  if (bundle.global_generation.value > limits::kMaxGenerationValue) {
+  if (bundle.global_generation.value > kMaxEncodedCounter) {
     return Status::failure(ErrorCode::Overflow, "bundle generation exceeds the supported range", {});
+  }
+  if (bundle.capability_catalog_generation.value > kMaxEncodedCounter) {
+    return Status::failure(ErrorCode::Overflow,
+                           "bundle capability catalog generation exceeds the supported range", {});
   }
   auto scope_status = validate_scope(bundle.scope);
   if (!scope_status.ok()) return scope_status;
@@ -671,7 +745,8 @@ Status validate_bundle(const PolicyBundle& bundle) {
     for (std::size_t j = i + 1; j < bundle.rules.size(); ++j) {
       const Rule& a = bundle.rules[i];
       const Rule& b = bundle.rules[j];
-      if (a.key() != b.key() || a.rule_class != b.rule_class) continue;
+      // Domain and subject may both contain a slash, so the joined key does not tell them apart.
+      if (a.domain != b.domain || a.subject != b.subject || a.rule_class != b.rule_class) continue;
       if (!scopes_overlap(a.scope, b.scope)) continue;
       if (a.rule_class == RuleClass::Mandatory && a.precedence != b.precedence) continue;
       if (a.value == b.value) continue;
@@ -680,7 +755,15 @@ Status validate_bundle(const PolicyBundle& bundle) {
                              a.id.to_string() + " vs " + b.id.to_string());
     }
   }
-  return validate_provenance_chain(bundle.provenance);
+  auto chain_status = validate_provenance_chain(bundle.provenance);
+  if (!chain_status.ok()) return chain_status;
+  // A bundle is stored and sent as JSON and read back under the element bound. One beyond it
+  // could be sealed and committed and never be read again.
+  if (json_values_at_most(bundle) > limits::kMaxJsonElements &&
+      bundle_to_json(bundle).node_count() > limits::kMaxJsonElements) {
+    return Status::failure(ErrorCode::TooLarge, "bundle carries more values than can be read back", {});
+  }
+  return Status::success();
 }
 
 Result<Digest> compute_bundle_integrity_digest(const PolicyBundle& bundle) {
@@ -721,43 +804,26 @@ Result<Digest> compute_bundle_integrity_digest(const PolicyBundle& bundle) {
 }
 
 Result<Digest> compute_bundle_compatibility_digest(const PolicyBundle& bundle) {
-  CanonicalWriter writer;
-  writer.tag("gpf.bundle.compatibility.v1");
-  writer.str(bundle.required_runtime.to_string());
-  writer.u64(bundle.capability_catalog_generation.value);
-
+  // Requirements on one capability keep the order of the rule identities, so the digest depends
+  // neither on the order of the rules nor on the standard library that sorts them.
+  std::vector<const Rule*> rules;
+  rules.reserve(bundle.rules.size());
+  for (const Rule& rule : bundle.rules) rules.push_back(&rule);
+  std::stable_sort(rules.begin(), rules.end(),
+                   [](const Rule* x, const Rule* y) { return x->id < y->id; });
   std::vector<CapabilityRequirement> requirements;
-  std::vector<std::string> surface;
-  for (const Rule& rule : bundle.rules) {
-    for (const auto& requirement : rule.capability_requirements) {
-      requirements.push_back(requirement);
-    }
-    surface.push_back(rule.domain + "/" + rule.subject + "@" + std::to_string(rule.version.major));
+  for (const Rule* rule : rules) {
+    for (const auto& requirement : rule->capability_requirements) requirements.push_back(requirement);
   }
-  std::sort(requirements.begin(), requirements.end(),
-            [](const CapabilityRequirement& a, const CapabilityRequirement& b) {
-              return a.capability < b.capability;
-            });
-  requirements.erase(std::unique(requirements.begin(), requirements.end(),
-                                 [](const CapabilityRequirement& a, const CapabilityRequirement& b) {
-                                   return a.capability == b.capability &&
-                                          a.min_version == b.min_version && a.optional == b.optional;
-                                 }),
-                     requirements.end());
-  writer.u64(static_cast<std::uint64_t>(requirements.size()));
-  for (const auto& requirement : requirements) {
-    writer.str(requirement.capability);
-    write_version(writer, requirement.min_version);
-    writer.boolean(requirement.optional);
-  }
-  std::sort(surface.begin(), surface.end());
-  surface.erase(std::unique(surface.begin(), surface.end()), surface.end());
-  writer.u64(static_cast<std::uint64_t>(surface.size()));
-  for (const std::string& entry : surface) writer.str(entry);
-  return Result<Digest>::success(writer.digest());
+  std::stable_sort(requirements.begin(), requirements.end(), requirement_name_less);
+  return Result<Digest>::success(compatibility_digest_over(bundle, requirements));
 }
 
-Result<Digest> compute_bundle_content_digest(const PolicyBundle& bundle) {
+Result<Digest> compute_bundle_content_digest(const PolicyBundle& authored) {
+  // What a publisher hands in is compared with what was sealed, and sealing sorts the targets of
+  // every scope: both are brought into that order first.
+  PolicyBundle bundle = authored;
+  normalize_bundle(bundle);
   std::vector<std::pair<RuleId, Digest>> rule_digests;
   rule_digests.reserve(bundle.rules.size());
   for (const Rule& rule : bundle.rules) {
@@ -822,7 +888,8 @@ Status verify_bundle(const PolicyBundle& bundle) {
   }
   auto compatibility = compute_bundle_compatibility_digest(bundle);
   if (!compatibility) return Status::failure(compatibility.error);
-  if (*compatibility != bundle.compatibility_digest) {
+  if (*compatibility != bundle.compatibility_digest &&
+      compatibility_digest_of_release_1_0_0(bundle) != bundle.compatibility_digest) {
     return Status::failure(ErrorCode::IntegrityFailure,
                            "bundle compatibility digest does not match content", bundle.id.to_string());
   }
@@ -867,6 +934,10 @@ Status validate_override(const LocalOverride& override_record) {
   if (override_record.target_bundle.is_nil()) return invalid("override names no target bundle");
   if (override_record.target_bundle_generation.is_nil()) {
     return invalid("override must be bound to the generation it overrides");
+  }
+  if (override_record.target_bundle_generation.value > kMaxEncodedCounter ||
+      override_record.local_generation.value > kMaxEncodedCounter) {
+    return Status::failure(ErrorCode::Overflow, "override generation exceeds the supported range", {});
   }
   if (override_record.target_rule_digest.is_zero() || override_record.target_bundle_digest.is_zero()) {
     return invalid("override must carry the digests of the rule and bundle it overrides");
@@ -942,6 +1013,10 @@ const CapabilityRef* CapabilitySnapshot::find(std::string_view capability) const
 }
 
 Status validate_capability_catalog(const CapabilityCatalog& catalog) {
+  if (catalog.generation.value > kMaxEncodedCounter) {
+    return Status::failure(ErrorCode::Overflow, "capability catalog generation exceeds the supported range",
+                           {});
+  }
   if (catalog.capabilities.size() > limits::kMaxBundlesPerFederation) {
     return Status::failure(ErrorCode::TooLarge, "capability catalog exceeds the size limit", {});
   }
@@ -963,6 +1038,10 @@ Status validate_capability_catalog(const CapabilityCatalog& catalog) {
 }
 
 Status validate_capability_snapshot(const SiteCapabilitySnapshot& snapshot) {
+  if (snapshot.catalog_generation.value > kMaxEncodedCounter) {
+    return Status::failure(ErrorCode::Overflow,
+                           "capability snapshot generation exceeds the supported range", {});
+  }
   if (snapshot.capabilities.size() > limits::kMaxBundlesPerFederation) {
     return Status::failure(ErrorCode::TooLarge, "capability snapshot exceeds the size limit", {});
   }
@@ -996,6 +1075,11 @@ NegotiationOutcome negotiate_capability(const CapabilityRequirement& requirement
     // The site has not been told about this capability yet: absence of declaration is not a
     // declaration of absence while its snapshot lags the catalog.
     if (snapshot.catalog_generation < catalog.generation) return NegotiationOutcome::CatalogStale;
+    // A site that never declared anything has not reported that it lacks the capability, whatever
+    // generation the catalog carries.
+    if (snapshot.catalog_generation.is_nil() && snapshot.capabilities.empty()) {
+      return NegotiationOutcome::CatalogStale;
+    }
     return NegotiationOutcome::UnsupportedCapability;
   }
   if (declared->version >= requirement.min_version) return NegotiationOutcome::Satisfied;
@@ -1198,6 +1282,10 @@ Result<Rule> rule_from_json(const JsonValue& value) {
     auto parsed = override_permission_from_name(permission->as_string());
     if (!parsed) return Result<Rule>::failure(parsed.error);
     rule.override_permission = *parsed;
+  } else if (rule.rule_class == RuleClass::Mandatory) {
+    // Absence of permission is refusal: binding policy that says nothing about overrides does not
+    // permit them.
+    rule.override_permission = OverridePermission::Prohibited;
   }
   if (const JsonValue* staleness = value.find("staleness")) {
     if (!staleness->is_object()) {

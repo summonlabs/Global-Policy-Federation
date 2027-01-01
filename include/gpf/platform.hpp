@@ -18,6 +18,14 @@ namespace gpf::platform {
 // Largest file this boundary will read in one piece. Anything larger is refused before reading.
 inline constexpr std::uint64_t kMaxReadBytes = 512ull * 1024ull * 1024ull;
 
+// The text of a path in UTF-8, and the path that such a text names. std::filesystem::path converts
+// through the code page of the system on Windows: letters it lacks are garbled or end in an
+// exception. A text that is no UTF-8 is taken the way the platform reads it.
+std::string path_text(const std::filesystem::path& path);
+std::filesystem::path path_from_text(std::string_view text);
+
+// A file that does not exist is NotFound; one that cannot be examined or read is never reported as
+// missing.
 Result<std::string> read_file(const std::filesystem::path& path,
                               std::uint64_t max_bytes = kMaxReadBytes);
 
@@ -37,7 +45,8 @@ Status sync_directory(const std::filesystem::path& directory);
 Status truncate_file(const std::filesystem::path& path, std::uint64_t size);
 
 Result<std::uint64_t> file_size(const std::filesystem::path& path);
-
+// False only when the path is known to be missing. A path that cannot be examined counts as present,
+// so that the operation that follows reports the reason.
 bool path_exists(const std::filesystem::path& path);
 
 // Removes a file if present. Missing files are not an error.

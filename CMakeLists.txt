@@ -91,13 +91,14 @@ if(GPF_BUILD_APPS)
   add_subdirectory(apps)
 endif()
 
+# The tests name the benchmark program, so its target has to exist before them.
+if(GPF_BUILD_BENCHMARKS)
+  add_subdirectory(benchmarks)
+endif()
+
 if(GPF_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
-endif()
-
-if(GPF_BUILD_BENCHMARKS)
-  add_subdirectory(benchmarks)
 endif()
 
 if(GPF_BUILD_EXAMPLES)

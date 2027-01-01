@@ -92,6 +92,25 @@ Status set_no_sigpipe(NativeHandle handle) {
   return Status::success();
 }
 
+// True when a call ended only because a signal arrived, which says nothing about the connection.
+bool interrupted() {
+#if defined(_WIN32)
+  return false;
+#else
+  return errno == EINTR;
+#endif
+}
+
+// True when the connection that was waiting has gone again before it was taken. The listener is
+// fine, and the next connection can be waited for.
+bool connection_gone_before_accept() {
+#if defined(_WIN32)
+  return WSAGetLastError() == WSAECONNRESET;
+#else
+  return errno == EINTR || errno == ECONNABORTED;
+#endif
+}
+
 // One send policy for every platform: the flag that suppresses SIGPIPE where the platform has it,
 // and nothing where it does not (Windows raises no such signal).
 #if defined(MSG_NOSIGNAL)
@@ -114,25 +133,30 @@ void ensure_initialized() { initialize(); }
 
 Socket::~Socket() { close(); }
 
-Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) { other.handle_ = -1; }
+Socket::Socket(Socket&& other) noexcept : handle_(other.handle_.exchange(-1)) {}
 
 Socket& Socket::operator=(Socket&& other) noexcept {
   if (this == &other) return *this;
   close();
-  handle_ = other.handle_;
-  other.handle_ = -1;
+  handle_ = other.handle_.exchange(-1);
   return *this;
 }
 
 bool Socket::is_open() const noexcept { return handle_ != -1; }
 
 void Socket::close() {
-  if (handle_ == -1) return;
-  close_handle(static_cast<NativeHandle>(handle_));
-  handle_ = -1;
+  std::lock_guard<std::mutex> lock(closing_);
+  const std::intptr_t handle = handle_.exchange(-1);
+  if (handle == -1) return;
+#if !defined(_WIN32)
+  // Closing a descriptor does not end an accept() or a read another thread waits in; this does.
+  (void)::shutdown(static_cast<NativeHandle>(handle), SHUT_RDWR);
+#endif
+  close_handle(static_cast<NativeHandle>(handle));
 }
 
 Status Socket::shutdown_both() {
+  std::lock_guard<std::mutex> lock(closing_);
   if (handle_ == -1) return Status::success();
 #if defined(_WIN32)
   const int outcome = ::shutdown(static_cast<NativeHandle>(handle_), SD_BOTH);
@@ -151,16 +175,14 @@ Status Socket::shutdown_both() {
 }
 
 bool is_valid_host(const std::string& host) noexcept {
+  // "localhost" and literal addresses, and nothing that a name service would have to answer.
   if (host.empty() || host.size() > 128) return false;
-  for (char c : host) {
-    const auto value = static_cast<unsigned char>(c);
-    const bool allowed = (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z') ||
-                         (value >= 'A' && value <= 'Z') || c == '.' || c == ':' || c == '-' ||
-                         c == '_';
-    if (!allowed) return false;
-  }
-  // No shell metacharacters, no path separators, no spaces: a host is a host.
-  return true;
+  initialize();
+  in_addr four{};
+  in6_addr six{};
+  if (host == "localhost") return true;
+  return host.find('\0') == std::string::npos && (::inet_pton(AF_INET, host.c_str(), &four) == 1 ||
+                                                  ::inet_pton(AF_INET6, host.c_str(), &six) == 1);
 }
 
 Result<Socket> Socket::listen(const std::string& address, std::uint16_t port, int backlog) {
@@ -184,8 +206,15 @@ Result<Socket> Socket::listen(const std::string& address, std::uint16_t port, in
   for (addrinfo* candidate = results; candidate != nullptr; candidate = candidate->ai_next) {
     const NativeHandle handle = ::socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
     if (handle == kInvalid) continue;
-    const int reuse = 1;
-    ::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    const int enabled = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR lets a second listener take a port on Windows that another one is serving, and
+    // connections then reach either of them.
+    constexpr int kBindOption = SO_EXCLUSIVEADDRUSE;
+#else
+    constexpr int kBindOption = SO_REUSEADDR;
+#endif
+    ::setsockopt(handle, SOL_SOCKET, kBindOption, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
     if (::bind(handle, candidate->ai_addr,
                static_cast<AddressLength>(candidate->ai_addrlen)) == 0 &&
         ::listen(handle, backlog) == 0) {
@@ -241,10 +270,12 @@ Result<Socket> Socket::accept() {
   if (!is_open()) {
     return Result<Socket>::failure(ErrorCode::InvalidState, "listener is not open");
   }
-  sockaddr_storage storage{};
-  AddressLength length = static_cast<AddressLength>(sizeof(storage));
-  const NativeHandle handle =
-      ::accept(static_cast<NativeHandle>(handle_), reinterpret_cast<sockaddr*>(&storage), &length);
+  NativeHandle handle = kInvalid;
+  do {
+    sockaddr_storage storage{};
+    AddressLength length = static_cast<AddressLength>(sizeof(storage));
+    handle = ::accept(static_cast<NativeHandle>(handle_), reinterpret_cast<sockaddr*>(&storage), &length);
+  } while (handle == kInvalid && is_open() && connection_gone_before_accept());
   if (handle == kInvalid) {
     return Result<Socket>::failure(ErrorCode::NotConnected, "accept failed on the listener");
   }
@@ -268,6 +299,7 @@ Status Socket::send_all(std::string_view bytes) {
     const ssize_t result = ::send(static_cast<NativeHandle>(handle_), bytes.data() + sent,
                                   static_cast<std::size_t>(chunk), kSendFlags);
 #endif
+    if (result < 0 && interrupted()) continue;
     if (result <= 0) return socket_error("send failed", std::to_string(sent) + " bytes written");
     sent += static_cast<std::size_t>(result);
   }
@@ -288,6 +320,7 @@ Result<std::string> Socket::receive_frame(std::size_t max_bytes) {
                                   4 - received, 0);
 #endif
     if (result == 0) return Result<std::string>::failure(ErrorCode::NotConnected, "peer closed the connection");
+    if (result < 0 && interrupted()) continue;
     if (result < 0) return Result<std::string>::failure(ErrorCode::IoError, "receive failed");
     received += static_cast<std::size_t>(result);
   }
@@ -322,6 +355,7 @@ Result<std::string> Socket::receive_frame(std::size_t max_bytes) {
       return Result<std::string>::failure(ErrorCode::NotConnected, "peer closed mid-frame",
                                           std::to_string(filled) + " of " + std::to_string(length));
     }
+    if (result < 0 && interrupted()) continue;
     if (result < 0) return Result<std::string>::failure(ErrorCode::IoError, "receive failed");
     filled += static_cast<std::size_t>(result);
   }
@@ -329,6 +363,10 @@ Result<std::string> Socket::receive_frame(std::size_t max_bytes) {
 }
 
 Status Socket::send_frame(std::string_view payload) {
+  if (payload.empty()) {
+    // The receiving side takes an empty frame for a protocol violation and closes the connection.
+    return Status::failure(ErrorCode::InvalidArgument, "a frame needs a payload");
+  }
   if (payload.size() > limits::kMaxWireMessageBytes) {
     return Status::failure(ErrorCode::TooLarge, "frame exceeds the size limit",
                            std::to_string(payload.size()));
@@ -369,6 +407,10 @@ std::uint16_t Socket::peer_port() const noexcept {
   if (storage.ss_family == AF_INET) {
     const auto* address = reinterpret_cast<const sockaddr_in*>(&storage);
     return ntohs(address->sin_port);
+  }
+  if (storage.ss_family == AF_INET6) {
+    const auto* address = reinterpret_cast<const sockaddr_in6*>(&storage);
+    return ntohs(address->sin6_port);
   }
   return 0;
 }

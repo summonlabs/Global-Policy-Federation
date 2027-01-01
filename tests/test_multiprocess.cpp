@@ -356,6 +356,7 @@ GPF_TEST(multiprocess, coordinator_and_site_negotiate_over_a_real_socket_and_sur
   REQUIRE(partition_effective != nullptr);
   const JsonValue* partition_entries = partition_effective->find("entries");
   REQUIRE(partition_entries != nullptr);
+  bool saw_override = false;
   bool saw_last_known_valid = false;
   bool saw_withheld = false;
   for (const JsonValue& entry : partition_entries->array_items()) {
@@ -363,13 +364,17 @@ GPF_TEST(multiprocess, coordinator_and_site_negotiate_over_a_real_socket_and_sur
     const JsonValue* state = entry.find("state");
     REQUIRE(subject != nullptr);
     REQUIRE(state != nullptr);
-    if (subject->as_string() == "power/max_kw" && state->as_string() == "last-known-valid") {
+    if (subject->as_string() == "power/max_kw" && state->as_string() == "overridden") {
+      saw_override = true;
+    }
+    if (subject->as_string() == "power/target_kw" && state->as_string() == "last-known-valid") {
       saw_last_known_valid = true;
     }
     if (subject->as_string() == "cooling/target_c" && state->as_string() == "withheld") {
       saw_withheld = true;
     }
   }
+  CHECK(saw_override);          // local overrides never needed the federation to be reachable
   CHECK(saw_last_known_valid);  // permitted by the policy's declared staleness window
   CHECK(saw_withheld);          // require-fresh policy is withheld, not silently kept
 

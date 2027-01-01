@@ -3,8 +3,10 @@
 #include "gpf/platform.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace gpf {
 namespace {
@@ -12,6 +14,74 @@ namespace {
 void set_reason(std::string* target, const std::string& value) {
   if (target != nullptr) *target = value;
 }
+
+// A store belongs to one site of one federation for as long as it exists. It is asked before it is
+// opened, because opening advances the store epoch and fences the process that owns the store. A
+// manifest that cannot be read is left to DurableStore::open, which reports why.
+Status refuse_foreign_store(const SiteConfig& config) {
+  const std::filesystem::path manifest = config.store_directory / "MANIFEST";
+  if (!platform::path_exists(manifest)) return Status::success();
+  auto text = platform::read_file(manifest, 1024 * 1024);
+  if (!text) return Status::success();
+  auto parsed = JsonValue::parse(*text);
+  if (!parsed || !parsed->is_object()) return Status::success();
+  auto federation = parsed->require_string("federation");
+  auto member = parsed->require_string("member");
+  auto site = parsed->require_string("site");
+  if (!federation || !member || !site) return Status::success();
+  if (*federation == config.federation.to_string() && *member == config.member.to_string() &&
+      *site == config.site.to_string()) {
+    return Status::success();
+  }
+  return Status::failure(ErrorCode::Divergent, "the store belongs to another site",
+                         *site + " of " + *member + " in " + *federation);
+}
+
+// The decision to accept or to refuse one bundle. It carries no time, so the same decision about a
+// repeated delivery has the same identity.
+Receipt bundle_receipt(const SiteConfig& config, const PolicyBundle& bundle, ReceiptKind kind,
+                       const char* reason_code, const std::string& detail) {
+  Receipt receipt;
+  receipt.federation = config.federation;
+  receipt.member = config.member;
+  receipt.site = config.site;
+  receipt.bundle = bundle.id;
+  receipt.global_generation = bundle.global_generation;
+  receipt.kind = kind;
+  receipt.reason_code = reason_code;
+  receipt.detail = detail;
+  receipt.bundle_digest = bundle.integrity_digest;
+  return receipt;
+}
+
+Receipt accepted_receipt(const SiteConfig& config, const PolicyBundle& bundle) {
+  return bundle_receipt(config, bundle, ReceiptKind::Accepted, "accepted",
+                        "bundle accepted for activation");
+}
+
+// Decodes the answer to one request. A coordinator that names the request it answers must name
+// this one; the released one leaves the field empty except in acknowledgements.
+Result<Envelope> decode_answer(const std::string& frame, SequenceNumber request, MessageType expected,
+                               const char* missing) {
+  auto envelope = decode_frame(frame);
+  if (!envelope.ok()) return envelope;
+  if (envelope->type != expected) {
+    return Result<Envelope>::failure(ErrorCode::MalformedInput, missing,
+                                     message_type_name(envelope->type));
+  }
+  if (!envelope->reply_to.is_nil() && envelope->reply_to != request) {
+    return Result<Envelope>::failure(ErrorCode::MalformedInput,
+                                     "federation answered another request",
+                                     std::to_string(envelope->reply_to.value));
+  }
+  return envelope;
+}
+
+// What one receipt report may hold. The frame has room for the envelope besides.
+constexpr std::size_t kMaxReportBytes = limits::kMaxWireMessageBytes - 64 * 1024;
+// How many messages in a row may find nothing recorded before the rest waits for the next report.
+// More than it takes to single out one refused receipt among the most a message holds.
+constexpr std::size_t kMaxEmptyAnswers = 32;
 
 }  // namespace
 
@@ -58,14 +128,16 @@ Result<std::unique_ptr<SiteRuntime>> SiteRuntime::open(const SiteConfig& config)
         ErrorCode::InvalidArgument, "worker thread count is outside the supported range",
         std::to_string(config.worker_threads));
   }
+  const Status own_store = refuse_foreign_store(config);
+  if (!own_store.ok()) return Result<std::unique_ptr<SiteRuntime>>::failure(own_store.error);
   StoreOpenOptions options;
   options.directory = config.store_directory;
   options.identity.federation = config.federation;
   options.identity.member = config.member;
   options.identity.site = config.site;
   options.identity.created_at = Timestamp{platform::system_now_millis()};
-  IdGenerator generator(config.id_seed);
-  options.identity.id.value = generator.next();
+  // The store draws its own identity: one derived from the configured seed is the same for every
+  // site that keeps the default.
 
   auto store = DurableStore::open(options);
   if (!store.ok()) return Result<std::unique_ptr<SiteRuntime>>::failure(store.error);
@@ -73,12 +145,17 @@ Result<std::unique_ptr<SiteRuntime>> SiteRuntime::open(const SiteConfig& config)
   auto runtime = std::unique_ptr<SiteRuntime>(new SiteRuntime());
   runtime->config_ = config;
   runtime->store_ = std::make_unique<DurableStore>(std::move(*store.value));
-  auto replayed = replay_records(runtime->store_->identity(), runtime->store_->records());
+  auto replayed = recover_site_state(*runtime->store_);
   if (!replayed) return Result<std::unique_ptr<SiteRuntime>>::failure(replayed.error);
   runtime->state_ = std::move(*replayed.value);
   runtime->state_.identity = runtime->store_->identity();
-  runtime->ledger_.set_federation(config.federation);
-  runtime->ledger_.set_root_member(config.root_member.is_nil() ? config.member : config.root_member);
+  {
+    // Delegated authority and revocations are durable: a restart during a partition must neither
+    // forget what was revoked nor what was delegated.
+    std::lock_guard<std::mutex> lock(runtime->mutex_);
+    const Status restored = runtime->restore_ledger_locked(Timestamp{platform::system_now_millis()});
+    if (!restored.ok()) return Result<std::unique_ptr<SiteRuntime>>::failure(restored.error);
+  }
   runtime->pending_receipts_ = runtime->state_.receipts;
   runtime->last_contact_at_ = runtime->state_.last_federation_contact;
   runtime->status_.store_epoch = runtime->store_->epoch();
@@ -92,6 +169,10 @@ Result<std::unique_ptr<SiteRuntime>> SiteRuntime::open(const SiteConfig& config)
   runtime->status_.applied_global_generation = runtime->state_.applied_global_generation;
   runtime->status_.local_generation = runtime->state_.local_generation;
   if (runtime->state_.has_catalog) runtime->catalog_ = runtime->state_.catalog;
+  {
+    std::lock_guard<std::mutex> lock(runtime->mutex_);
+    runtime->complete_acceptance_receipts_locked();
+  }
   runtime->start_workers();
   runtime->emit(SiteEvent{SiteEventKind::StoreOpened, recovery_outcome_name(runtime->store_->recovery().outcome),
                           runtime->store_->recovery().detail, PolicyBundleId{}, OverrideId{},
@@ -115,6 +196,7 @@ void SiteRuntime::stop_workers() {
     stopping_ = true;
     status_.stopping = true;
     queue_.clear();
+    status_.queued_tasks = 0;
   }
   // Both populations must be woken: the workers so they can return, and any caller blocked on a
   // queued compilation, whose task was just abandoned by clearing the queue. Without the second
@@ -127,28 +209,37 @@ void SiteRuntime::stop_workers() {
   }
   workers_.clear();
   workers_started_ = false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  status_.worker_threads = 0;
 }
 
 Status SiteRuntime::shutdown() { return shutdown_internal(true); }
 
 Status SiteRuntime::shutdown_internal(bool report_event) {
+  std::shared_ptr<net::Socket> socket;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) return Status::success();
     stopped_ = true;
-  }
-  stop_workers();
-  if (socket_ != nullptr) {
-    socket_->close();
+    stopping_ = true;
+    status_.stopping = true;
+    status_.connected = false;
+    status_.partitioned = true;
+    socket = std::move(socket_);
     socket_.reset();
   }
+  // A synchronization or a report of another thread may be waiting on this socket. Ending both
+  // directions wakes it; the socket itself lives until the last of them has let go of it.
+  if (socket != nullptr) (void)socket->shutdown_both();
+  socket.reset();
+  stop_workers();
   if (store_ != nullptr) {
     const Status status = store_->close();
     if (!status.ok()) return status;
   }
   if (report_event) {
     emit(SiteEvent{SiteEventKind::Shutdown, "shutdown", "site runtime stopped", PolicyBundleId{},
-                   OverrideId{}, Generation{}, status_.receipts});
+                   OverrideId{}, Generation{}, status().receipts});
   }
   return Status::success();
 }
@@ -161,6 +252,7 @@ void SiteRuntime::set_listener(SiteEventListener listener) {
 void SiteRuntime::set_membership(MembershipBinding membership) {
   std::lock_guard<std::mutex> lock(mutex_);
   membership_ = std::move(membership);
+  ++policy_revision_;
 }
 
 void SiteRuntime::emit(const SiteEvent& event) const {
@@ -170,11 +262,25 @@ void SiteRuntime::emit(const SiteEvent& event) const {
     listener = listener_;
   }
   if (!listener) return;
+  // A throwing callback is contained here: it must never unwind through a locked region or
+  // through a caller that is committing durable state.
+  std::string failure;
   try {
     listener(event);
+    return;
+  } catch (const std::exception& error) {
+    failure = error.what();
   } catch (...) {
-    // A throwing callback is contained here: it must never unwind through a locked region or
-    // through a caller that is committing durable state.
+    failure = "the listener threw something that is no exception";
+  }
+  // It is reported once, to the same listener; a listener that fails on that report as well is
+  // not asked again.
+  try {
+    listener(SiteEvent{SiteEventKind::CallbackFailed, "callback-failed",
+                       std::string(site_event_kind_name(event.kind)) + ": " + failure, event.bundle,
+                       event.override_id, event.generation, 1});
+  } catch (...) {
+    return;
   }
 }
 
@@ -190,8 +296,15 @@ void SiteRuntime::worker_loop() {
       status_.queued_tasks = queue_.size();
     }
     if (task == nullptr) continue;
-    CompileTask local = *task;
-    Result<EffectivePolicy> result = build_effective(local);
+    Result<EffectivePolicy> result;
+    try {
+      result = build_effective(*task);
+    } catch (const std::exception& error) {
+      // An exception that leaves a worker thread ends the process.
+      result = Result<EffectivePolicy>::failure(ErrorCode::Internal, "compilation failed", error.what());
+    } catch (...) {
+      result = Result<EffectivePolicy>::failure(ErrorCode::Internal, "compilation failed");
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       task->result = std::move(result);
@@ -225,31 +338,35 @@ Result<EffectivePolicy> SiteRuntime::build_effective(const CompileTask& task) co
 }
 
 Result<EffectivePolicy> SiteRuntime::compile_effective_policy(Timestamp now) {
-  auto task = std::make_shared<CompileTask>();
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (stopping_) {
-      return Result<EffectivePolicy>::failure(ErrorCode::Cancelled, "runtime is stopping");
-    }
-    if (queue_.size() >= limits::kMaxQueueDepth) {
-      return Result<EffectivePolicy>::failure(ErrorCode::Busy, "compilation queue is full");
-    }
-    task->state = state_;
-    task->membership = membership_;
-    task->catalog = catalog_;
-    task->ledger = ledger_;
-    task->store_epoch = store_ != nullptr ? store_->epoch() : Epoch{};
-    task->global_generation = state_.applied_global_generation;
-    task->local_generation = state_.local_generation;
-    task->now = now;
-    task->partitioned = !status_.connected;
-    task->last_contact_at = last_contact_at_;
-    queue_.push_back(task);
-    status_.queued_tasks = queue_.size();
+  std::unique_lock<std::mutex> lock(mutex_);
+  return compile_locked(now, lock);
+}
+
+// Compiles on a worker and returns with the state lock held, so that a caller who commits the
+// result commits it against the state it was checked against.
+Result<EffectivePolicy> SiteRuntime::compile_locked(Timestamp now, std::unique_lock<std::mutex>& lock) {
+  if (stopping_) {
+    return Result<EffectivePolicy>::failure(ErrorCode::Cancelled, "runtime is stopping");
   }
+  if (queue_.size() >= limits::kMaxQueueDepth) {
+    return Result<EffectivePolicy>::failure(ErrorCode::Busy, "compilation queue is full");
+  }
+  auto task = std::make_shared<CompileTask>();
+  task->state = state_;
+  task->membership = membership_;
+  task->catalog = catalog_;
+  task->ledger = ledger_;
+  task->store_epoch = store_ != nullptr ? store_->epoch() : Epoch{};
+  task->global_generation = state_.applied_global_generation;
+  task->local_generation = state_.local_generation;
+  task->policy_revision = policy_revision_;
+  task->now = now;
+  task->partitioned = status_.partitioned;
+  task->last_contact_at = last_contact_at_;
+  queue_.push_back(task);
+  status_.queued_tasks = queue_.size();
   work_available_.notify_one();
 
-  std::unique_lock<std::mutex> lock(mutex_);
   work_finished_.wait(lock, [&] { return task->done || stopping_; });
   if (!task->done) {
     return Result<EffectivePolicy>::failure(ErrorCode::Cancelled,
@@ -261,8 +378,12 @@ Result<EffectivePolicy> SiteRuntime::compile_effective_policy(Timestamp now) {
         ErrorCode::Fenced, "compilation result belongs to an earlier store epoch",
         std::to_string(task->store_epoch.value) + " vs " + std::to_string(store_->epoch().value));
   }
+  // The generations do not tell everything the policy is built from: an override registered under
+  // the current local generation, a revocation, a grant, a catalog, a capability declaration, the
+  // membership and the connection move on without them.
   if (task->global_generation != state_.applied_global_generation ||
-      task->local_generation != state_.local_generation) {
+      task->local_generation != state_.local_generation ||
+      task->policy_revision != policy_revision_) {
     ++status_.stale_compilations;
     return Result<EffectivePolicy>::failure(
         ErrorCode::StaleGeneration, "state moved on while the compilation was running",
@@ -273,16 +394,77 @@ Result<EffectivePolicy> SiteRuntime::compile_effective_policy(Timestamp now) {
   if (!task->result.ok()) return Result<EffectivePolicy>::failure(task->result.error);
   return task->result;
 }
-Status SiteRuntime::append_receipt_locked(Receipt receipt, Timestamp now) {
-  if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) {
-    return Status::failure(ErrorCode::TooLarge, "receipt log exceeds the configured limit",
-                           std::to_string(state_.receipts.size()));
+
+Status SiteRuntime::commit_locked(StoreRecordKind kind, const std::string& payload, Timestamp now) {
+  auto expected = store_->last_sequence().next();
+  if (!expected) return Status::failure(expected.error);
+  StoreRecord record;
+  record.kind = kind;
+  record.writer_epoch = store_->epoch();
+  record.sequence = *expected;
+  record.at = now;
+  record.payload = payload;
+  record.payload_digest = Sha256::hash(payload);
+  // Every open applies every record again, and one record that cannot be applied closes the store
+  // for good. So it is tried before it is appended, against the counters it has to agree with;
+  // callers have already looked for the same identity among what the state holds.
+  PersistedSiteState trial;
+  trial.identity = state_.identity;
+  trial.applied_sequence = state_.applied_sequence;
+  trial.applied_global_generation = state_.applied_global_generation;
+  trial.local_generation = state_.local_generation;
+  trial.next_receipt_sequence = state_.next_receipt_sequence;
+  trial.authority_epoch = state_.authority_epoch;
+  bool applied = false;
+  const Status readable = apply_record(trial, record, applied);
+  if (!readable.ok()) return readable;
+
+  const Status appended = store_->append(kind, payload, now);
+  if (!appended.ok()) return appended;
+  record.sequence = store_->last_sequence();
+  const Status status = apply_record(state_, record, applied);
+  if (!status.ok()) return status;
+  // Evidence does not change what the policy is built from; everything else does.
+  if (kind != StoreRecordKind::ReceiptAppended && kind != StoreRecordKind::ConflictRecorded &&
+      kind != StoreRecordKind::BundleActivated) {
+    ++policy_revision_;
   }
+  return Status::success();
+}
+
+Status SiteRuntime::restore_ledger_locked(Timestamp now) {
+  ledger_.set_federation(config_.federation);
+  ledger_.set_root_member(config_.root_member);
+  const Status restored =
+      ledger_.restore(state_.grants, state_.revocations, state_.authority_epoch, now);
+  if (restored.ok()) return restored;
+  // Delegations that cannot be trusted give nobody a right, but what was revoked stays revoked.
+  return ledger_.restore(std::vector<AuthorityGrant>{}, state_.revocations, state_.authority_epoch, now);
+}
+
+void SiteRuntime::complete_acceptance_receipts_locked() {
+  if (!store_->is_writable()) return;
+  std::set<ReceiptId> known;
+  for (const Receipt& receipt : state_.receipts) known.insert(receipt.id);
+  for (const PolicyBundle& bundle : state_.accepted_bundles) {
+    const Receipt receipt = accepted_receipt(config_, bundle);
+    if (known.count(derive_receipt_id(receipt)) != 0) continue;
+    // The process ended between the acceptance and its receipt. The decision is durable, so its
+    // evidence follows now; what cannot be written now follows at the next open.
+    if (!append_receipt_locked(receipt, Timestamp{platform::system_now_millis()}).ok()) return;
+  }
+}
+
+Status SiteRuntime::append_receipt_locked(Receipt receipt, Timestamp now) {
   // Receipt identities are derived from the decision itself, so recording the same decision twice
   // is one receipt rather than two: duplicated delivery cannot inflate the evidence trail.
   const ReceiptId derived = derive_receipt_id(receipt);
   for (const Receipt& existing : state_.receipts) {
     if (existing.id == derived) return Status::success();
+  }
+  if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) {
+    return Status::failure(ErrorCode::TooLarge, "receipt log exceeds the configured limit",
+                           std::to_string(state_.receipts.size()));
   }
   receipt.id = derived;
   receipt.sequence = state_.next_receipt_sequence;
@@ -290,19 +472,9 @@ Status SiteRuntime::append_receipt_locked(Receipt receipt, Timestamp now) {
   if (!next) return Status::failure(next.error);
   const Status sealed = seal_receipt(receipt);
   if (!sealed.ok()) return sealed;
-  const std::string payload = encode_receipt_record(receipt);
-  const Status appended =
-      store_->append(StoreRecordKind::ReceiptAppended, payload, now);
-  if (!appended.ok()) return appended;
-  StoreRecord record;
-  record.kind = StoreRecordKind::ReceiptAppended;
-  record.writer_epoch = store_->epoch();
-  record.sequence = store_->last_sequence();
-  record.payload = payload;
-  record.payload_digest = Sha256::hash(payload);
-  bool applied = false;
-  const Status status = apply_record(state_, record, applied);
-  if (!status.ok()) return status;
+  const Status committed =
+      commit_locked(StoreRecordKind::ReceiptAppended, encode_receipt_record(receipt), now);
+  if (!committed.ok()) return committed;
   state_.next_receipt_sequence = *next;
   pending_receipts_.push_back(receipt);
   status_.receipts = state_.receipts.size();
@@ -312,21 +484,16 @@ Status SiteRuntime::append_receipt_locked(Receipt receipt, Timestamp now) {
 
 bool SiteRuntime::authority_allows_bundle_locked(const PolicyBundle& bundle, Timestamp now,
                                                  std::string* reason) const {
-  bool has_mandatory = false;
-  bool has_non_mandatory = false;
-  std::vector<std::string> domains;
+  // Binding policy and other policy are different rights, and each right is limited to conflict
+  // domains: every domain the bundle has rules in is asked for, never the bundle as a whole.
+  std::set<std::string> mandatory_domains;
+  std::set<std::string> other_domains;
   for (const Rule& rule : bundle.rules) {
-    if (rule.rule_class == RuleClass::Mandatory) {
-      has_mandatory = true;
-    } else {
-      has_non_mandatory = true;
-    }
-    if (std::find(domains.begin(), domains.end(), rule.domain) == domains.end()) {
-      domains.push_back(rule.domain);
-    }
+    (rule.rule_class == RuleClass::Mandatory ? mandatory_domains : other_domains).insert(rule.domain);
   }
-  const std::string domain = domains.size() == 1 ? domains.front() : std::string();
-  if (has_mandatory) {
+  // An empty bundle still needs an explicit right to publish.
+  if (bundle.rules.empty()) other_domains.insert(std::string());
+  for (const std::string& domain : mandatory_domains) {
     const AuthorityDecision decision = ledger_.evaluate(bundle.issuer_member,
                                                         AuthorityAction::PublishMandatory, bundle.scope,
                                                         domain, now, &membership_);
@@ -335,20 +502,10 @@ bool SiteRuntime::authority_allows_bundle_locked(const PolicyBundle& bundle, Tim
       return false;
     }
   }
-  if (has_non_mandatory) {
+  for (const std::string& domain : other_domains) {
     const AuthorityDecision decision = ledger_.evaluate(bundle.issuer_member,
                                                         AuthorityAction::PublishPolicy, bundle.scope,
                                                         domain, now, &membership_);
-    if (!decision.granted()) {
-      set_reason(reason, std::string("publish-policy:") + authority_outcome_name(decision.outcome));
-      return false;
-    }
-  }
-  if (!has_mandatory && !has_non_mandatory) {
-    // An empty bundle still needs an explicit right to publish.
-    const AuthorityDecision decision = ledger_.evaluate(bundle.issuer_member,
-                                                        AuthorityAction::PublishPolicy, bundle.scope,
-                                                        std::string(), now, &membership_);
     if (!decision.granted()) {
       set_reason(reason, std::string("publish-policy:") + authority_outcome_name(decision.outcome));
       return false;
@@ -380,28 +537,14 @@ Status SiteRuntime::accept_bundle(const PolicyBundle& bundle, bool* accepted, st
       set_reason(reason_code, "not-applicable");
       return Status::success();
     }
-    if (!authority_allows_bundle_locked(bundle, Timestamp{platform::system_now_millis()}, &denial)) {
-      set_reason(reason_code, reasons::kAuthorityDenied);
-      Receipt receipt;
-      receipt.federation = config_.federation;
-      receipt.member = config_.member;
-      receipt.site = config_.site;
-      receipt.bundle = bundle.id;
-      receipt.global_generation = bundle.global_generation;
-      receipt.kind = ReceiptKind::Rejected;
-      receipt.reason_code = reasons::kAuthorityDenied;
-      receipt.detail = denial;
-      receipt.bundle_digest = bundle.integrity_digest;
-      const Status recorded = append_receipt_locked(receipt, Timestamp{platform::system_now_millis()});
-      if (!recorded.ok()) return recorded;
-      denied = true;
-    }
-    if (denied) {
-      // Reported after the lock is released, below.
-    } else {
+    // A decision that was already made is answered before the publisher's authority is asked again:
+    // a repeated delivery after a grant expired must not produce a second, contradictory receipt.
     for (const PolicyBundle& existing : state_.accepted_bundles) {
       if (existing.id == bundle.id) {
         if (existing.integrity_digest == bundle.integrity_digest) {
+          const Status recorded = append_receipt_locked(accepted_receipt(config_, bundle),
+                                                        Timestamp{platform::system_now_millis()});
+          if (!recorded.ok()) return recorded;
           if (accepted != nullptr) *accepted = true;
           set_reason(reason_code, "already-accepted");
           return Status::success();
@@ -410,35 +553,32 @@ Status SiteRuntime::accept_bundle(const PolicyBundle& bundle, bool* accepted, st
         return Status::success();
       }
     }
-    const std::string payload = encode_bundle_record(bundle);
-    const Status appended = store_->append(StoreRecordKind::BundleAccepted, payload,
-                                           Timestamp{platform::system_now_millis()});
-    if (!appended.ok()) return appended;
-    StoreRecord record;
-    record.kind = StoreRecordKind::BundleAccepted;
-    record.writer_epoch = store_->epoch();
-    record.sequence = store_->last_sequence();
-    record.payload = payload;
-    record.payload_digest = Sha256::hash(payload);
-    bool applied = false;
-    const Status status = apply_record(state_, record, applied);
-    if (!status.ok()) return status;
-    status_.accepted_bundles = state_.accepted_bundles.size();
-    status_.applied_global_generation = state_.applied_global_generation;
-    if (accepted != nullptr) *accepted = true;
-    set_reason(reason_code, "accepted");
-    Receipt receipt;
-    receipt.federation = config_.federation;
-    receipt.member = config_.member;
-    receipt.site = config_.site;
-    receipt.bundle = bundle.id;
-    receipt.global_generation = bundle.global_generation;
-    receipt.kind = ReceiptKind::Accepted;
-    receipt.reason_code = "accepted";
-    receipt.detail = "bundle accepted for activation";
-    receipt.bundle_digest = bundle.integrity_digest;
-    const Status recorded = append_receipt_locked(receipt, Timestamp{platform::system_now_millis()});
-    if (!recorded.ok()) return recorded;
+    if (!authority_allows_bundle_locked(bundle, Timestamp{platform::system_now_millis()}, &denial)) {
+      set_reason(reason_code, reasons::kAuthorityDenied);
+      const Status recorded = append_receipt_locked(
+          bundle_receipt(config_, bundle, ReceiptKind::Rejected, reasons::kAuthorityDenied, denial),
+          Timestamp{platform::system_now_millis()});
+      if (!recorded.ok()) return recorded;
+      denied = true;
+    }
+    if (denied) {
+      // Reported after the lock is released, below.
+    } else {
+      if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) {
+        // An acceptance without its receipt is half a decision: refused before anything is written.
+        return Status::failure(ErrorCode::TooLarge, "receipt log exceeds the configured limit",
+                               std::to_string(state_.receipts.size()));
+      }
+      const Status committed = commit_locked(StoreRecordKind::BundleAccepted, encode_bundle_record(bundle),
+                                             Timestamp{platform::system_now_millis()});
+      if (!committed.ok()) return committed;
+      status_.accepted_bundles = state_.accepted_bundles.size();
+      status_.applied_global_generation = state_.applied_global_generation;
+      if (accepted != nullptr) *accepted = true;
+      set_reason(reason_code, "accepted");
+      const Status recorded = append_receipt_locked(accepted_receipt(config_, bundle),
+                                                    Timestamp{platform::system_now_millis()});
+      if (!recorded.ok()) return recorded;
     }
   }
   if (denied) {
@@ -495,19 +635,9 @@ Status SiteRuntime::register_override(const LocalOverride& record, bool* accepte
       if (state_.overrides.size() >= limits::kMaxOverridesPerSite) {
         return Status::failure(ErrorCode::TooLarge, "override log exceeds the configured limit");
       }
-      const std::string payload = encode_override_record(record);
-      const Status appended =
-          store_->append(StoreRecordKind::OverrideRegistered, payload, record.created_at);
-      if (!appended.ok()) return appended;
-      StoreRecord stored;
-      stored.kind = StoreRecordKind::OverrideRegistered;
-      stored.writer_epoch = store_->epoch();
-      stored.sequence = store_->last_sequence();
-      stored.payload = payload;
-      stored.payload_digest = Sha256::hash(payload);
-      bool applied = false;
-      const Status status = apply_record(state_, stored, applied);
-      if (!status.ok()) return status;
+      const Status committed = commit_locked(StoreRecordKind::OverrideRegistered,
+                                             encode_override_record(record), record.created_at);
+      if (!committed.ok()) return committed;
       status_.overrides = state_.overrides.size();
       status_.local_generation = state_.local_generation;
       if (accepted != nullptr) *accepted = true;
@@ -534,164 +664,186 @@ Status SiteRuntime::set_capabilities(const SiteCapabilitySnapshot& snapshot) {
   const Status validity = validate_capability_snapshot(snapshot);
   if (!validity.ok()) return validity;
   std::lock_guard<std::mutex> lock(mutex_);
-  const std::string payload = encode_capability_record(snapshot);
-  const Timestamp now{platform::system_now_millis()};
-  const Status appended = store_->append(StoreRecordKind::CapabilitySnapshotUpdated, payload, now);
-  if (!appended.ok()) return appended;
-  StoreRecord record;
-  record.kind = StoreRecordKind::CapabilitySnapshotUpdated;
-  record.writer_epoch = store_->epoch();
-  record.sequence = store_->last_sequence();
-  record.payload = payload;
-  record.payload_digest = Sha256::hash(payload);
-  bool applied = false;
-  return apply_record(state_, record, applied);
+  return commit_locked(StoreRecordKind::CapabilitySnapshotUpdated, encode_capability_record(snapshot),
+                       Timestamp{platform::system_now_millis()});
 }
 
 Status SiteRuntime::ingest_sync(const SyncResponseMessage& response, Timestamp now,
                                 std::size_t* accepted_count, std::size_t* rejected_count) {
-  std::vector<PolicyBundle> candidates;
+  return apply_sync(response, Epoch{}, now, accepted_count, rejected_count);
+}
+
+Status SiteRuntime::apply_sync(const SyncResponseMessage& response, Epoch federation_epoch, Timestamp now,
+                               std::size_t* accepted_count, std::size_t* rejected_count) {
+  if (!response.complete) {
+    // A partial view is refused rather than applied: acting on half a policy is worse than
+    // waiting for a complete one.
+    return Status::failure(ErrorCode::Indeterminate,
+                           "federation sent an explicitly partial sync response");
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    last_contact_at_ = now;
+    // The catalog and the whole authority trail are judged before the first record is written.
     if (response.has_catalog) {
       const Status validity = validate_capability_catalog(response.catalog);
       if (!validity.ok()) return validity;
-      // The catalog is durable site state, not a transient cache: after a restart during a
-      // partition the site must still know which capabilities exist so that "unsupported" and
-      // "not yet told" stay different answers.
-      if (!state_.has_catalog || state_.catalog.generation < response.catalog.generation) {
-        catalog_ = response.catalog;
-        const std::string payload = encode_catalog_record(response.catalog);
-        const Status appended =
-            store_->append(StoreRecordKind::CapabilityCatalogUpdated, payload, now);
-        if (!appended.ok()) return appended;
-        StoreRecord catalog_record;
-        catalog_record.kind = StoreRecordKind::CapabilityCatalogUpdated;
-        catalog_record.writer_epoch = store_->epoch();
-        catalog_record.sequence = store_->last_sequence();
-        catalog_record.payload = payload;
-        catalog_record.payload_digest = Sha256::hash(payload);
-        bool catalog_applied = false;
-        const Status catalog_status = apply_record(state_, catalog_record, catalog_applied);
-        if (!catalog_status.ok()) return catalog_status;
-      } else {
-        catalog_ = state_.catalog;
-      }
-    } else if (state_.has_catalog) {
-      catalog_ = state_.catalog;
     }
+    std::vector<AuthorityGrant> grants = state_.grants;
+    std::map<GrantId, Digest> known_grants;
+    for (const AuthorityGrant& grant : grants) known_grants.emplace(grant.id, grant.digest);
     for (const AuthorityGrant& grant : response.grants) {
-      bool present = false;
-      for (const AuthorityGrant& existing : state_.grants) {
-        if (existing.id == grant.id) {
-          present = true;
-          break;
-        }
+      if (grant.federation != config_.federation) {
+        return Status::failure(ErrorCode::Divergent, "sync carries a grant of another federation",
+                               grant.id.to_string());
       }
-      if (!present) {
-        const std::string payload = encode_grant_record(grant);
-        const Status appended = store_->append(StoreRecordKind::AuthorityGrantAdded, payload, now);
-        if (!appended.ok()) return appended;
-        StoreRecord record;
-        record.kind = StoreRecordKind::AuthorityGrantAdded;
-        record.writer_epoch = store_->epoch();
-        record.sequence = store_->last_sequence();
-        record.payload = payload;
-        record.payload_digest = Sha256::hash(payload);
-        bool applied = false;
-        const Status status = apply_record(state_, record, applied);
-        if (!status.ok()) return status;
+      const auto known = known_grants.emplace(grant.id, grant.digest);
+      if (known.second) {
+        grants.push_back(grant);
+      } else if (known.first->second != grant.digest) {
+        return Status::failure(ErrorCode::Divergent,
+                               "sync carries a known grant identity with different content",
+                               grant.id.to_string());
       }
+    }
+    std::vector<RevocationRecord> revocations = state_.revocations;
+    std::map<RevocationId, Digest> known_revocations;
+    for (const RevocationRecord& revocation : revocations) {
+      known_revocations.emplace(revocation.id, revocation.digest);
     }
     for (const RevocationRecord& revocation : response.revocations) {
-      bool present = false;
-      for (const RevocationRecord& existing : state_.revocations) {
-        if (existing.id == revocation.id) {
-          present = true;
-          break;
-        }
+      if (revocation.federation != config_.federation) {
+        return Status::failure(ErrorCode::Divergent, "sync carries a revocation of another federation",
+                               revocation.id.to_string());
       }
-      if (!present) {
-        const std::string payload = encode_revocation_record(revocation);
-        const Status appended = store_->append(StoreRecordKind::RevocationApplied, payload, now);
-        if (!appended.ok()) return appended;
-        StoreRecord record;
-        record.kind = StoreRecordKind::RevocationApplied;
-        record.writer_epoch = store_->epoch();
-        record.sequence = store_->last_sequence();
-        record.payload = payload;
-        record.payload_digest = Sha256::hash(payload);
-        bool applied = false;
-        const Status status = apply_record(state_, record, applied);
-        if (!status.ok()) return status;
+      const auto known = known_revocations.emplace(revocation.id, revocation.digest);
+      if (known.second) {
+        revocations.push_back(revocation);
+      } else if (known.first->second != revocation.digest) {
+        return Status::failure(ErrorCode::Divergent,
+                               "sync carries a known revocation identity with different content",
+                               revocation.id.to_string());
       }
     }
-    // Rebuild the authority ledger from persisted grants and revocations, then answer the one
-    // question the site needs: may this publisher publish this policy?
-    ledger_.restore(state_.grants, state_.revocations, state_.authority_epoch, now);
-    ledger_.set_federation(config_.federation);
-    ledger_.set_root_member(config_.root_member.is_nil() ? config_.member : config_.root_member);
-    for (const PolicyBundle& bundle : response.bundles) {
-      candidates.push_back(bundle);
+    // The epoch only moves forward: an answer that names an older one brings nothing back.
+    const Epoch epoch = std::max(state_.authority_epoch, federation_epoch);
+    AuthorityLedger trail(config_.federation);
+    trail.set_root_member(config_.root_member);
+    const Status trusted = trail.restore(grants, revocations, epoch, now);
+    if (!trusted.ok()) return trusted;
+
+    // What takes authority away is written first, so that no crash leaves a grant behind without
+    // the revocation that came with it.
+    Status stored = Status::success();
+    if (epoch > state_.authority_epoch) {
+      stored = commit_locked(StoreRecordKind::AuthorityEpochAdvanced, encode_epoch_record(epoch), now);
     }
+    for (std::size_t i = state_.revocations.size(); stored.ok() && i < revocations.size(); ++i) {
+      stored = commit_locked(StoreRecordKind::RevocationApplied, encode_revocation_record(revocations[i]),
+                             now);
+    }
+    for (std::size_t i = state_.grants.size(); stored.ok() && i < grants.size(); ++i) {
+      stored = commit_locked(StoreRecordKind::AuthorityGrantAdded, encode_grant_record(grants[i]), now);
+    }
+    // The catalog is durable site state, not a transient cache: after a restart during a partition
+    // the site must still know which capabilities exist so that "unsupported" and "not yet told"
+    // stay different answers.
+    if (stored.ok() && response.has_catalog &&
+        (!state_.has_catalog || state_.catalog.generation < response.catalog.generation)) {
+      stored = commit_locked(StoreRecordKind::CapabilityCatalogUpdated,
+                             encode_catalog_record(response.catalog), now);
+    }
+    if (state_.has_catalog) catalog_ = state_.catalog;
     status_.authority_epoch = state_.authority_epoch;
+    if (!stored.ok()) {
+      // What did become durable counts from now on, exactly as it would after a restart.
+      (void)restore_ledger_locked(now);
+      return stored;
+    }
+    ledger_ = std::move(trail);
   }
 
   std::size_t accepted = 0;
   std::size_t rejected = 0;
-  for (const PolicyBundle& bundle : candidates) {
+  for (const PolicyBundle& bundle : response.bundles) {
     bool was_accepted = false;
     std::string reason;
     const Status status = accept_bundle(bundle, &was_accepted, &reason);
     if (!status.ok()) return status;
     if (was_accepted) {
-      ++accepted;
-    } else if (reason != "already-accepted" && reason != "not-applicable") {
+      // A repeated delivery accepts nothing new.
+      if (reason != "already-accepted") ++accepted;
+    } else if (reason != "not-applicable") {
       ++rejected;
     }
+  }
+  {
+    // Only a synchronization that was applied to its end is verified contact.
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_contact_at_ = now;
   }
   if (accepted_count != nullptr) *accepted_count = accepted;
   if (rejected_count != nullptr) *rejected_count = rejected;
   return Status::success();
 }
-Result<EffectivePolicy> SiteRuntime::activate(Timestamp now, std::size_t* receipts_recorded) {
-  auto compiled = compile_effective_policy(now);
-  if (!compiled) return compiled;
-  std::lock_guard<std::mutex> lock(mutex_);
-  const std::string payload = encode_generation_record(state_.applied_global_generation,
-                                                       state_.local_generation, last_contact_at_);
-  const Status appended = store_->append(StoreRecordKind::BundleActivated, payload, now);
-  if (!appended.ok()) return Result<EffectivePolicy>::failure(appended.error);
-  StoreRecord record;
-  record.kind = StoreRecordKind::BundleActivated;
-  record.writer_epoch = store_->epoch();
-  record.sequence = store_->last_sequence();
-  record.payload = payload;
-  record.payload_digest = Sha256::hash(payload);
-  bool applied = false;
-  const Status status = apply_record(state_, record, applied);
-  if (!status.ok()) return Result<EffectivePolicy>::failure(status.error);
 
-  std::size_t recorded = 0;
-  for (const Receipt& receipt : compiled->receipts) {
-    if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) break;
-    bool duplicate = false;
-    for (const Receipt& existing : state_.receipts) {
-      if (existing.id == receipt.id) {
-        duplicate = true;
-        break;
-      }
+Result<EffectivePolicy> SiteRuntime::activate(Timestamp now, std::size_t* receipts_recorded) {
+  Result<EffectivePolicy> compiled;
+  std::vector<ConflictRecord> conflicts;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    compiled = compile_locked(now, lock);
+    if (!compiled) return compiled;
+    // The lock is held since the result was found current: what is committed here is the decision
+    // about this state and no other.
+    const Status activated = commit_locked(
+        StoreRecordKind::BundleActivated,
+        encode_generation_record(state_.applied_global_generation, state_.local_generation,
+                                 last_contact_at_),
+        now);
+    if (!activated.ok()) return Result<EffectivePolicy>::failure(activated.error);
+
+    for (const ConflictRecord& conflict : compiled->conflicts) {
+      if (state_.conflicts.size() >= limits::kMaxConflictRecords) break;
+      if (!validate_conflict(conflict).ok()) continue;
+      const bool known = std::any_of(state_.conflicts.begin(), state_.conflicts.end(),
+                                     [&](const ConflictRecord& existing) {
+                                       return existing.id == conflict.id;
+                                     });
+      if (known) continue;
+      const Status committed =
+          commit_locked(StoreRecordKind::ConflictRecorded, encode_conflict_record(conflict), now);
+      if (!committed.ok()) return Result<EffectivePolicy>::failure(committed.error);
+      status_.conflicts = state_.conflicts.size();
+      conflicts.push_back(conflict);
     }
-    if (duplicate) continue;
-    const Status receipt_status = append_receipt_locked(receipt, now);
-    if (!receipt_status.ok()) return Result<EffectivePolicy>::failure(receipt_status.error);
-    ++recorded;
+
+    std::size_t recorded = 0;
+    for (const Receipt& receipt : compiled->receipts) {
+      if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) break;
+      const std::size_t before = state_.receipts.size();
+      const Status receipt_status = append_receipt_locked(receipt, now);
+      if (!receipt_status.ok()) return Result<EffectivePolicy>::failure(receipt_status.error);
+      if (state_.receipts.size() != before) ++recorded;
+    }
+    status_.local_generation = state_.local_generation;
+    status_.applied_global_generation = state_.applied_global_generation;
+    if (receipts_recorded != nullptr) *receipts_recorded = recorded;
   }
-  status_.local_generation = state_.local_generation;
-  status_.applied_global_generation = state_.applied_global_generation;
-  if (receipts_recorded != nullptr) *receipts_recorded = recorded;
+  for (const ConflictRecord& conflict : conflicts) {
+    emit(SiteEvent{SiteEventKind::ConflictRecorded, conflict.reason_code,
+                   conflict.domain + "/" + conflict.subject + ": " + conflict.detail,
+                   conflict.bundles.empty() ? PolicyBundleId{} : conflict.bundles.front(), OverrideId{},
+                   compiled->global_generation, 1});
+  }
+  emit(SiteEvent{SiteEventKind::PolicyApplied, "applied", "effective policy activated", PolicyBundleId{},
+                 OverrideId{}, compiled->global_generation, compiled->rules_applied});
   return compiled;
+}
+
+void SiteRuntime::set_partitioned_locked(bool partitioned) {
+  if (status_.partitioned == partitioned) return;
+  status_.partitioned = partitioned;
+  ++policy_revision_;
 }
 
 Status SiteRuntime::connect(const std::string& host, std::uint16_t port) {
@@ -700,26 +852,56 @@ Status SiteRuntime::connect(const std::string& host, std::uint16_t port) {
     disconnect(socket.error.message);
     return Status::failure(socket.error);
   }
+  auto fresh = std::make_shared<net::Socket>(std::move(*socket.value));
+  std::shared_ptr<net::Socket> previous;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (socket_ != nullptr) socket_->close();
-    socket_ = std::make_unique<net::Socket>(std::move(*socket.value));
+    if (stopping_) return Status::failure(ErrorCode::Cancelled, "runtime is stopping");
+    previous = std::move(socket_);
+    socket_ = std::move(fresh);
     status_.connected = true;
-    status_.partitioned = false;
-    last_contact_at_ = Timestamp{platform::system_now_millis()};
+    // An open socket says nothing about who answers on it or what the federation published in the
+    // meantime. The partition ends with the first synchronization over this connection.
+    set_partitioned_locked(true);
   }
+  if (previous != nullptr) (void)previous->shutdown_both();
+  previous.reset();
   emit(SiteEvent{SiteEventKind::Connected, "connected", host + ":" + std::to_string(port), PolicyBundleId{},
                  OverrideId{}, Generation{}, 1});
   return Status::success();
 }
 
 Status SiteRuntime::sync_once(Timestamp now, std::size_t* accepted_count, std::size_t* rejected_count) {
+  std::shared_ptr<net::Socket> socket;
+  Epoch federation_epoch{};
+  SyncResponseMessage response;
+  std::string lost;
+  Status status = exchange_sync(socket, federation_epoch, response, lost);
+  if (!status.ok() && socket == nullptr) return status;
+  if (!lost.empty()) {
+    drop_connection(socket, lost);
+    return status;
+  }
+  if (status.ok()) status = apply_sync(response, federation_epoch, now, accepted_count, rejected_count);
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Another connection may have taken the place of this one in the meantime.
+  if (socket_ == socket) set_partitioned_locked(!status.ok());
+  return status;
+}
+
+// One handshake and one sync request with their answers. Requests and answers of two threads must
+// not mix on one connection, so the exchange has a lock of its own. No callback runs under it: the
+// reason for a lost connection is handed back and reported by the caller.
+Status SiteRuntime::exchange_sync(std::shared_ptr<net::Socket>& socket, Epoch& federation_epoch,
+                                  SyncResponseMessage& response, std::string& lost) {
+  std::lock_guard<std::mutex> exchange(exchange_mutex_);
   HelloMessage hello;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (socket_ == nullptr) {
       return Status::failure(ErrorCode::NotConnected, "site is not connected to the federation");
     }
+    socket = socket_;
     hello.federation = config_.federation;
     hello.member = config_.member;
     hello.site = config_.site;
@@ -729,135 +911,185 @@ Status SiteRuntime::sync_once(Timestamp now, std::size_t* accepted_count, std::s
     hello.runtime_version = config_.runtime_version;
     hello.capabilities = state_.capabilities;
   }
-  SequenceNumber request{1};
-  const Status sent = socket_->send_frame(encode_frame(make_envelope(MessageType::Hello, request, hello_to_json(hello))));
+  const SequenceNumber request{1};
+  const Status sent = socket->send_frame(encode_frame(make_envelope(MessageType::Hello, request, hello_to_json(hello))));
   if (!sent.ok()) {
-    disconnect("hello could not be sent");
+    lost = "hello could not be sent";
     return sent;
   }
-  auto welcome_frame = socket_->receive_frame(limits::kMaxWireMessageBytes);
+  auto welcome_frame = socket->receive_frame(limits::kMaxWireMessageBytes);
   if (!welcome_frame.ok()) {
-    disconnect("welcome was not received");
+    lost = "welcome was not received";
     return Status::failure(welcome_frame.error);
   }
-  auto welcome_envelope = decode_frame(*welcome_frame);
-  if (!welcome_envelope.ok()) return Status::failure(welcome_envelope.error);
-  if (welcome_envelope->type != MessageType::Welcome) {
-    return Status::failure(ErrorCode::MalformedInput, "federation did not answer with a welcome");
+  auto welcome_envelope = decode_answer(*welcome_frame, request, MessageType::Welcome,
+                                        "federation did not answer with a welcome");
+  // Nothing more is said to a peer that did not welcome this site, or welcomed it to another
+  // federation: receipts reported to it would count as delivered.
+  if (!welcome_envelope.ok()) {
+    lost = "federation refused the handshake";
+    return Status::failure(welcome_envelope.error);
   }
   auto welcome = welcome_from_json(welcome_envelope->body);
-  if (!welcome) return Status::failure(welcome.error);
+  if (!welcome) {
+    lost = "welcome could not be read";
+    return Status::failure(welcome.error);
+  }
   if (welcome->federation != config_.federation) {
+    lost = "federation identity does not match";
     return Status::failure(ErrorCode::Divergent, "federation identity does not match");
   }
+  federation_epoch = welcome->authority_epoch;
 
   SyncRequestMessage request_message;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     request_message.applied_global_generation = state_.applied_global_generation;
   }
-  SequenceNumber sync_id{2};
-  const Status sync_sent = socket_->send_frame(
+  const SequenceNumber sync_id{2};
+  const Status sync_sent = socket->send_frame(
       encode_frame(make_envelope(MessageType::SyncRequest, sync_id, sync_request_to_json(request_message))));
   if (!sync_sent.ok()) {
-    disconnect("sync request could not be sent");
+    lost = "sync request could not be sent";
     return sync_sent;
   }
-  auto response_frame = socket_->receive_frame(limits::kMaxWireMessageBytes);
+  auto response_frame = socket->receive_frame(limits::kMaxWireMessageBytes);
   if (!response_frame.ok()) {
-    disconnect("sync response was not received");
+    lost = "sync response was not received";
     return Status::failure(response_frame.error);
   }
-  auto response_envelope = decode_frame(*response_frame);
+  auto response_envelope = decode_answer(*response_frame, sync_id, MessageType::SyncResponse,
+                                         "federation did not answer with a sync response");
   if (!response_envelope.ok()) return Status::failure(response_envelope.error);
-  if (response_envelope->type != MessageType::SyncResponse) {
-    return Status::failure(ErrorCode::MalformedInput, "federation did not answer with a sync response");
-  }
-  auto response = sync_response_from_json(response_envelope->body);
-  if (!response) return Status::failure(response.error);
-  if (!response->complete) {
-    // A partial view is refused rather than applied: acting on half a policy is worse than
-    // waiting for a complete one.
-    return Status::failure(ErrorCode::Indeterminate,
-                           "federation sent an explicitly partial sync response");
-  }
-  return ingest_sync(*response, now, accepted_count, rejected_count);
+  auto decoded = sync_response_from_json(response_envelope->body);
+  if (!decoded) return Status::failure(decoded.error);
+  response = std::move(*decoded.value);
+  return Status::success();
 }
 
 Status SiteRuntime::report_receipts(Timestamp now, std::size_t* reported) {
-  std::vector<Receipt> batch;
+  std::shared_ptr<net::Socket> socket;
+  std::size_t acknowledged = 0;
+  std::string lost;
+  const Status status = exchange_receipts(now, socket, acknowledged, lost);
+  if (acknowledged != 0) {
+    emit(SiteEvent{SiteEventKind::ReceiptsReported, "reported", "receipts acknowledged", PolicyBundleId{},
+                   OverrideId{}, Generation{}, acknowledged});
+  }
+  if (!lost.empty()) drop_connection(socket, lost);
+  if (reported != nullptr) *reported = acknowledged;
+  return status;
+}
+
+// Reports everything that waited when the call began, in messages the federation can read. The
+// acknowledgement names only how many receipts of a message were recorded. Where that is not all of
+// them, the message is asked again in halves until it is clear which ones are safe to drop:
+// repeating is harmless, because the federation deduplicates by identity.
+Status SiteRuntime::exchange_receipts(Timestamp now, std::shared_ptr<net::Socket>& socket,
+                                      std::size_t& acknowledged, std::string& lost) {
+  std::lock_guard<std::mutex> exchange(exchange_mutex_);
+  std::vector<Receipt> waiting;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (socket_ == nullptr) {
       return Status::failure(ErrorCode::NotConnected, "site is not connected to the federation");
     }
-    const std::size_t limit = std::min(pending_receipts_.size(), limits::kMaxPendingReceipts);
-    batch.assign(pending_receipts_.begin(), pending_receipts_.begin() + static_cast<std::ptrdiff_t>(limit));
+    socket = socket_;
+    waiting = pending_receipts_;
   }
-  if (batch.empty()) {
-    if (reported != nullptr) *reported = 0;
-    return Status::success();
+  std::size_t empty_answers = 0;
+  std::size_t next = 0;
+  while (next < waiting.size()) {
+    std::size_t end = next;
+    std::size_t bytes = 0;
+    while (end < waiting.size() && end - next < limits::kMaxPendingReceipts) {
+      const std::size_t size = encode_receipt_record(waiting[end]).size() + 1;
+      if (end != next && bytes + size > kMaxReportBytes) break;
+      bytes += size;
+      ++end;
+    }
+    std::vector<std::pair<std::size_t, std::size_t>> ranges{{next, end}};
+    next = end;
+    while (!ranges.empty()) {
+      const std::size_t first = ranges.back().first;
+      const std::size_t last = ranges.back().second;
+      ranges.pop_back();
+      ReceiptReportMessage report;
+      report.receipts.assign(waiting.begin() + static_cast<std::ptrdiff_t>(first),
+                             waiting.begin() + static_cast<std::ptrdiff_t>(last));
+      report.replay = true;  // receipts are re-reported until acknowledged; the federation deduplicates
+      const SequenceNumber id{3};
+      const Status sent = socket->send_frame(
+          encode_frame(make_envelope(MessageType::ReceiptReport, id, receipt_report_to_json(report))));
+      if (!sent.ok()) {
+        lost = "receipt report could not be sent";
+        return sent;
+      }
+      auto ack_frame = socket->receive_frame(limits::kMaxWireMessageBytes);
+      if (!ack_frame.ok()) {
+        lost = "receipt acknowledgement was not received";
+        return Status::failure(ack_frame.error);
+      }
+      auto ack_envelope =
+          decode_answer(*ack_frame, id, MessageType::Ack, "federation did not acknowledge the receipts");
+      if (!ack_envelope.ok()) return Status::failure(ack_envelope.error);
+      auto ack = ack_from_json(ack_envelope->body);
+      if (!ack) return Status::failure(ack.error);
+      if (!ack->accepted) {
+        return Status::failure(ErrorCode::Refused, "federation refused the receipts", ack->detail);
+      }
+      const std::size_t count = last - first;
+      std::lock_guard<std::mutex> lock(mutex_);
+      // Contact counts where the federation has identified itself on this connection.
+      if (socket_ == socket && !status_.partitioned) last_contact_at_ = now;
+      if (ack->request_id.value < count) {
+        empty_answers = ack->request_id.value == 0 ? empty_answers + 1 : 0;
+        // A federation that takes nothing at all, for example because it is full, is not asked
+        // about every single receipt.
+        if (empty_answers >= kMaxEmptyAnswers) return Status::success();
+        if (count > 1) {
+          const std::size_t middle = first + count / 2;
+          ranges.emplace_back(middle, last);
+          ranges.emplace_back(first, middle);
+        }
+        continue;
+      }
+      empty_answers = 0;
+      std::set<ReceiptId> recorded;
+      for (const Receipt& receipt : report.receipts) recorded.insert(receipt.id);
+      pending_receipts_.erase(std::remove_if(pending_receipts_.begin(), pending_receipts_.end(),
+                                             [&](const Receipt& receipt) {
+                                               return recorded.count(receipt.id) != 0;
+                                             }),
+                              pending_receipts_.end());
+      status_.pending_receipts = pending_receipts_.size();
+      status_.reported_receipts += count;
+      acknowledged += count;
+    }
   }
-  ReceiptReportMessage report;
-  report.receipts = batch;
-  report.replay = true;  // receipts are re-reported until acknowledged; the federation deduplicates
-  SequenceNumber id{3};
-  const Status sent = socket_->send_frame(
-      encode_frame(make_envelope(MessageType::ReceiptReport, id, receipt_report_to_json(report))));
-  if (!sent.ok()) {
-    disconnect("receipt report could not be sent");
-    return sent;
-  }
-  auto ack_frame = socket_->receive_frame(limits::kMaxWireMessageBytes);
-  if (!ack_frame.ok()) {
-    disconnect("receipt acknowledgement was not received");
-    return Status::failure(ack_frame.error);
-  }
-  auto ack_envelope = decode_frame(*ack_frame);
-  if (!ack_envelope.ok()) return Status::failure(ack_envelope.error);
-  if (ack_envelope->type != MessageType::Ack) {
-    return Status::failure(ErrorCode::MalformedInput, "federation did not acknowledge the receipts");
-  }
-  auto ack = ack_from_json(ack_envelope->body);
-  if (!ack) return Status::failure(ack.error);
-  if (!ack->accepted) {
-    return Status::failure(ErrorCode::Refused, "federation refused the receipts", ack->detail);
-  }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const std::set<std::string> acknowledged = [&] {
-      std::set<std::string> ids;
-      const std::size_t count = std::min(batch.size(), static_cast<std::size_t>(ack->request_id.value));
-      for (std::size_t i = 0; i < count; ++i) ids.insert(batch[i].id.to_string());
-      return ids;
-    }();
-    pending_receipts_.erase(std::remove_if(pending_receipts_.begin(), pending_receipts_.end(),
-                                           [&](const Receipt& receipt) {
-                                             return acknowledged.count(receipt.id.to_string()) != 0;
-                                           }),
-                            pending_receipts_.end());
-    status_.pending_receipts = pending_receipts_.size();
-    status_.reported_receipts += acknowledged.size();
-    last_contact_at_ = now;
-  }
-  emit(SiteEvent{SiteEventKind::ReceiptsReported, "reported", "receipts acknowledged", PolicyBundleId{},
-                 OverrideId{}, Generation{}, batch.size()});
-  if (reported != nullptr) *reported = batch.size();
   return Status::success();
 }
 
-void SiteRuntime::disconnect(const std::string& reason) {
+void SiteRuntime::disconnect(const std::string& reason) { drop_connection(nullptr, reason); }
+
+// Ends the connection a failed exchange used, or whichever there is when none is named. Two threads
+// that find the same connection broken report it once, and neither ends the one that replaced it.
+void SiteRuntime::drop_connection(const std::shared_ptr<net::Socket>& used, const std::string& reason) {
   bool was_connected = false;
+  std::shared_ptr<net::Socket> socket;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (used != nullptr && socket_ != used) return;
     was_connected = status_.connected;
     status_.connected = false;
-    status_.partitioned = true;
-  }
-  if (socket_ != nullptr) {
-    socket_->close();
+    set_partitioned_locked(true);
+    socket = std::move(socket_);
     socket_.reset();
   }
+  // Another thread may be waiting on this socket: ending both directions wakes it, and the socket
+  // is closed when the last of them has let go of it.
+  if (socket != nullptr) (void)socket->shutdown_both();
+  socket.reset();
   if (was_connected || !reason.empty()) {
     emit(SiteEvent{SiteEventKind::Disconnected, "disconnected", reason, PolicyBundleId{}, OverrideId{},
                    Generation{}, 1});
@@ -899,6 +1131,48 @@ Generation highest_generation(const std::vector<PolicyBundle>& bundles) {
   return highest;
 }
 
+// A change the journal refused did not happen: the ledger goes back to what the durable state says,
+// so an unsaved grant authorizes nothing and an unsaved revocation can be issued again.
+void forget_unsaved_authority(AuthorityLedger& ledger, const PersistedSiteState& state, Timestamp now) {
+  const Status restored = ledger.restore(state.grants, state.revocations, state.authority_epoch, now);
+  (void)restored;
+}
+
+bool same_revocation(const RevocationRecord& held, RevocationRecord offered) {
+  if (held.id != offered.id) return false;
+  // The ledger fills in the epoch of a revocation that names none.
+  if (offered.authority_epoch.value == 0) offered.authority_epoch = held.authority_epoch;
+  auto digest = compute_revocation_digest(offered);
+  return digest.ok() && *digest == held.digest;
+}
+
+// Encodes the answer to a sync request within the bounds the site reads it under. What does not fit
+// is left out and the answer is marked incomplete: a frame the site cannot read would tell it nothing.
+std::string encode_sync_answer(SyncResponseMessage response, SequenceNumber id, SequenceNumber reply_to) {
+  for (;;) {
+    Envelope envelope = make_envelope(MessageType::SyncResponse, id, sync_response_to_json(response));
+    envelope.reply_to = reply_to;
+    constexpr std::size_t kEnvelopeElements = 5;  // the envelope itself, v, type, id and reply_to
+    if (envelope.body.node_count() + kEnvelopeElements <= limits::kMaxJsonElements &&
+        response.grants.size() <= limits::kMaxGrantsPerFederation &&
+        response.revocations.size() <= limits::kMaxRevocations) {
+      std::string frame = encode_frame(envelope);
+      if (frame.size() <= limits::kMaxWireMessageBytes) return frame;
+    }
+    response.complete = false;
+    if (!response.bundles.empty()) {
+      const std::size_t kept = response.bundles.size() / 2;
+      response.bundles.erase(response.bundles.begin() + static_cast<std::ptrdiff_t>(kept),
+                             response.bundles.end());
+      continue;
+    }
+    response.grants.clear();
+    response.revocations.clear();
+    response.has_catalog = false;
+    response.catalog = CapabilityCatalog{};
+  }
+}
+
 }  // namespace
 
 FederationRuntime::FederationRuntime() = default;
@@ -925,15 +1199,27 @@ Result<std::unique_ptr<FederationRuntime>> FederationRuntime::open(const Federat
   options.identity.member = config.root_member;
   options.identity.site = config.coordinator_site;
   options.identity.created_at = Timestamp{platform::system_now_millis()};
-  IdGenerator generator(config.id_seed);
-  options.identity.id.value = generator.next();
+  // A chosen seed decides the identity of a new store. The default must not: every store would carry
+  // the same identity, and a file of one would pass for a file of the other.
+  if (config.id_seed != FederationConfig{}.id_seed) {
+    IdGenerator generator(config.id_seed);
+    options.identity.id.value = generator.next();
+  }
   auto store = DurableStore::open(options);
   if (!store.ok()) return Result<std::unique_ptr<FederationRuntime>>::failure(store.error);
 
   auto runtime = std::unique_ptr<FederationRuntime>(new FederationRuntime());
   runtime->config_ = config;
   runtime->store_ = std::make_unique<DurableStore>(std::move(*store.value));
-  auto replayed = replay_records(runtime->store_->identity(), runtime->store_->records());
+  if (runtime->store_->identity().federation != config.federation) {
+    // The persisted identity wins: serving this journal under another name would hand the policy of
+    // one federation to the sites of another.
+    return Result<std::unique_ptr<FederationRuntime>>::failure(
+        ErrorCode::Divergent, "the store belongs to another federation",
+        runtime->store_->identity().federation.to_string());
+  }
+  // What a compaction moved into the snapshot is state as much as the records that follow it.
+  auto replayed = recover_site_state(*runtime->store_);
   if (!replayed) return Result<std::unique_ptr<FederationRuntime>>::failure(replayed.error);
   runtime->state_ = std::move(*replayed.value);
   runtime->state_.identity = runtime->store_->identity();
@@ -960,40 +1246,68 @@ Result<std::unique_ptr<FederationRuntime>> FederationRuntime::open(const Federat
 }
 
 Status FederationRuntime::append_record_locked(StoreRecordKind kind, std::string payload, Timestamp now) {
-  const Status appended = store_->append(kind, payload, now);
-  if (!appended.ok()) return appended;
   StoreRecord record;
   record.kind = kind;
-  record.writer_epoch = store_->epoch();
-  record.sequence = store_->last_sequence();
   record.payload = payload;
   record.payload_digest = Sha256::hash(payload);
+  // The record is read back before it is written. One record that replay refuses would close the
+  // whole store at the next start, and refusing it here leaves no trace.
+  {
+    PersistedSiteState trial;
+    trial.identity = state_.identity;
+    record.sequence = SequenceNumber{1};
+    bool readable = false;
+    const Status trial_status = apply_record(trial, record, readable);
+    if (!trial_status.ok()) {
+      auto parsed = JsonValue::parse(payload);
+      return parsed.ok() ? trial_status : Status::failure(parsed.error);
+    }
+  }
+  const Status appended = store_->append(kind, std::move(payload), now);
+  if (!appended.ok()) return appended;
+  record.writer_epoch = store_->epoch();
+  record.sequence = store_->last_sequence();
   bool applied = false;
   return apply_record(state_, record, applied);
+}
+
+// Journals a grant the ledger accepted, as the ledger holds it: the ledger seals a grant that came
+// without a digest and fills in the epoch, and only that form can be read back.
+Status FederationRuntime::persist_grant_locked(GrantId id, Timestamp now) {
+  for (const AuthorityGrant& existing : state_.grants) {
+    // Re-applying the same delegation is a no-op instead of another journal record.
+    if (existing.id == id) return Status::success();
+  }
+  const AuthorityGrant* stored = ledger_.find_grant(id);
+  if (stored == nullptr) return Status::failure(ErrorCode::Internal, "the ledger lost a grant", id.to_string());
+  const Status persisted = append_record_locked(StoreRecordKind::AuthorityGrantAdded,
+                                                encode_grant_record(*stored), now);
+  if (!persisted.ok()) {
+    forget_unsaved_authority(ledger_, state_, now);
+    return persisted;
+  }
+  status_.grants = state_.grants.size();
+  status_.authority_epoch = ledger_.epoch();
+  return Status::success();
 }
 
 Status FederationRuntime::add_root_grant(const AuthorityGrant& grant, Timestamp now) {
   std::lock_guard<std::mutex> lock(mutex_);
   const Status status = ledger_.add_root_grant(grant, now);
   if (!status.ok()) return status;
-  const Status persisted = append_record_locked(StoreRecordKind::AuthorityGrantAdded,
-                                                encode_grant_record(grant), now);
-  if (!persisted.ok()) return persisted;
-  status_.grants = state_.grants.size();
-  status_.authority_epoch = ledger_.epoch();
-  return Status::success();
+  return persist_grant_locked(grant.id, now);
 }
 
 Status FederationRuntime::add_grant(const AuthorityGrant& grant, Timestamp now,
                                     const MembershipBinding* membership) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (state_.grants.size() >= limits::kMaxGrantsPerFederation && ledger_.find_grant(grant.id) == nullptr) {
+    // A site refuses a sync that carries more grants than this, so it could never sync again.
+    return Status::failure(ErrorCode::TooLarge, "federation holds too many grants");
+  }
   const Status status = ledger_.add_grant(grant, now, membership);
   if (!status.ok()) return status;
-  const Status persisted = append_record_locked(StoreRecordKind::AuthorityGrantAdded,
-                                                encode_grant_record(grant), now);
-  if (!persisted.ok()) return persisted;
-  status_.grants = state_.grants.size();
-  return Status::success();
+  return persist_grant_locked(grant.id, now);
 }
 
 Status FederationRuntime::set_membership(MembershipBinding membership) {
@@ -1009,15 +1323,14 @@ Status FederationRuntime::set_catalog(const CapabilityCatalog& catalog, Timestam
   if (!validity.ok()) return validity;
   std::lock_guard<std::mutex> lock(mutex_);
   if (state_.has_catalog && state_.catalog.generation == catalog.generation &&
-      state_.catalog.capabilities.size() == catalog.capabilities.size()) {
+      state_.catalog.capabilities == catalog.capabilities) {
     // Re-declaring the same catalog is a no-op instead of another journal record.
-    catalog_ = catalog;
     return Status::success();
   }
-  catalog_ = catalog;
   const Status persisted = append_record_locked(StoreRecordKind::CapabilityCatalogUpdated,
                                                 encode_catalog_record(catalog), now);
   if (!persisted.ok()) return persisted;
+  catalog_ = catalog;
   status_.catalog_generation = catalog.generation.value;
   return Status::success();
 }
@@ -1028,61 +1341,68 @@ Status FederationRuntime::publish_bundle(PolicyBundle bundle, Timestamp now, std
     set_reason(reason_code, "wrong-federation");
     return Status::failure(ErrorCode::InvalidArgument, "bundle belongs to another federation");
   }
+  // The order rules and scope targets were written in is not content: stored bundles are normalized,
+  // and the comparisons below need the same form.
+  normalize_bundle(bundle);
   std::lock_guard<std::mutex> lock(mutex_);
+  // Re-applying the same plan must not publish the same bundle twice: identity plus content
+  // decides, so an unchanged publication is a no-op and a changed one is refused rather than
+  // silently re-versioned. The no-op comes first: it publishes nothing, so it needs no authority,
+  // and the publisher's grant may have been revoked since.
+  const PolicyBundle* published = nullptr;
+  for (const PolicyBundle& existing : state_.accepted_bundles) {
+    if (existing.id == bundle.id) {
+      published = &existing;
+      break;
+    }
+  }
+  if (published != nullptr) {
+    auto content = compute_bundle_content_digest(bundle);
+    if (!content) return Status::failure(content.error);
+    auto existing_content = compute_bundle_content_digest(*published);
+    if (!existing_content) return Status::failure(existing_content.error);
+    if (*existing_content == *content) {
+      set_reason(reason_code, "already-published");
+      return Status::success();
+    }
+  }
   if (state_.accepted_bundles.size() >= limits::kMaxBundlesPerFederation) {
     return Status::failure(ErrorCode::TooLarge, "federation holds too many published bundles");
   }
   // Rights are checked per rule class, because publishing binding policy is a different right
-  // from publishing a default.
-  bool has_mandatory = false;
-  bool has_other = false;
-  std::vector<std::string> domains;
+  // from publishing a default, and per conflict domain, because a grant names the domains it covers.
+  std::vector<std::string> mandatory_domains;
+  std::vector<std::string> other_domains;
   for (const Rule& rule : bundle.rules) {
-    if (rule.rule_class == RuleClass::Mandatory) {
-      has_mandatory = true;
-    } else {
-      has_other = true;
-    }
+    std::vector<std::string>& domains =
+        rule.rule_class == RuleClass::Mandatory ? mandatory_domains : other_domains;
     if (std::find(domains.begin(), domains.end(), rule.domain) == domains.end()) {
       domains.push_back(rule.domain);
     }
   }
-  const std::string single_domain = domains.size() == 1 ? domains.front() : std::string();
-  if (bundle.rules.empty()) has_other = true;
-  if (has_mandatory) {
+  // An empty bundle still needs an explicit right to publish.
+  if (bundle.rules.empty()) other_domains.emplace_back();
+  for (const std::string& domain : mandatory_domains) {
     const AuthorityDecision decision = ledger_.evaluate(bundle.issuer_member,
                                                         AuthorityAction::PublishMandatory, bundle.scope,
-                                                        single_domain, now, &membership_);
+                                                        domain, now, &membership_);
     if (!decision.granted()) {
       set_reason(reason_code, std::string("publish-mandatory:") + authority_outcome_name(decision.outcome));
       return Status::failure(ErrorCode::Unauthorized, "issuer holds no mandatory publication authority",
                              decision.detail);
     }
   }
-  if (has_other) {
+  for (const std::string& domain : other_domains) {
     const AuthorityDecision decision = ledger_.evaluate(bundle.issuer_member,
                                                         AuthorityAction::PublishPolicy, bundle.scope,
-                                                        single_domain, now, &membership_);
+                                                        domain, now, &membership_);
     if (!decision.granted()) {
       set_reason(reason_code, std::string("publish-policy:") + authority_outcome_name(decision.outcome));
       return Status::failure(ErrorCode::Unauthorized, "issuer holds no publication authority",
                              decision.detail);
     }
   }
-
-  // Re-applying the same plan must not publish the same bundle twice: identity plus content
-  // decides, so an unchanged publication is a no-op and a changed one is refused rather than
-  // silently re-versioned.
-  auto content = compute_bundle_content_digest(bundle);
-  if (!content) return Status::failure(content.error);
-  for (const PolicyBundle& existing : state_.accepted_bundles) {
-    if (!(existing.id == bundle.id)) continue;
-    auto existing_content = compute_bundle_content_digest(existing);
-    if (!existing_content) return Status::failure(existing_content.error);
-    if (*existing_content == *content) {
-      set_reason(reason_code, "already-published");
-      return Status::success();
-    }
+  if (published != nullptr) {
     set_reason(reason_code, "divergent-content");
     return Status::failure(ErrorCode::Divergent,
                            "the same bundle identity was published with different content",
@@ -1119,28 +1439,81 @@ Status FederationRuntime::revoke(RevocationRecord record, Timestamp now,
                                  const MembershipBinding* membership) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (record.federation.is_nil()) record.federation = config_.federation;
+  for (const RevocationRecord& existing : state_.revocations) {
+    // Re-applying the same plan: this revocation is in force already and is not applied twice.
+    if (same_revocation(existing, record)) return Status::success();
+  }
+  if (state_.revocations.size() >= limits::kMaxRevocations) {
+    return Status::failure(ErrorCode::TooLarge, "federation holds too many revocations");
+  }
+  const Status covered = revocation_is_covered_locked(record, membership != nullptr ? membership : &membership_);
+  if (!covered.ok()) return covered;
   const Status status = ledger_.add_revocation(record, now, membership);
   if (!status.ok()) return status;
+  // Journaled as the ledger holds it: sealed, and with the epoch it was issued under.
   const Status persisted = append_record_locked(StoreRecordKind::RevocationApplied,
-                                                encode_revocation_record(record), now);
-  if (!persisted.ok()) return persisted;
+                                                encode_revocation_record(ledger_.revocations().back()), now);
+  if (!persisted.ok()) {
+    forget_unsaved_authority(ledger_, state_, now);
+    return persisted;
+  }
   status_.revocations = state_.revocations.size();
+  return Status::success();
+}
+
+// A delegated right to revoke reaches as far as its grant. The ledger checks that for grants; what a
+// bundle or a rule addresses is known only here, where the published bundles are.
+Status FederationRuntime::revocation_is_covered_locked(const RevocationRecord& record,
+                                                       const MembershipBinding* membership) const {
+  if (record.authority.is_nil() || record.target == RevocationTarget::Grant) return Status::success();
+  const AuthorityGrant* authority = ledger_.find_grant(record.authority);
+  if (authority == nullptr || authority->action != AuthorityAction::Revoke ||
+      authority->grantee != record.actor_member) {
+    return Status::success();  // refused by the ledger, with the reason that applies
+  }
+  for (const PolicyBundle& bundle : state_.accepted_bundles) {
+    const bool whole_bundle = record.target == RevocationTarget::Bundle;
+    if (whole_bundle && bundle.id.value != record.target_id) continue;
+    bool covered = !whole_bundle || scope_contains_scope(authority->scope, bundle.scope, membership);
+    for (const Rule& rule : bundle.rules) {
+      if (!whole_bundle && rule.id.value != record.target_id) continue;
+      if (!whole_bundle && !scope_contains_scope(authority->scope, rule.scope, membership)) covered = false;
+      if (!authority->covers_domain(rule.domain)) covered = false;
+    }
+    if (!covered) {
+      return Status::failure(ErrorCode::Forbidden, "revocation authority does not cover the target scope",
+                             bundle.id.to_string());
+    }
+  }
   return Status::success();
 }
 
 SyncResponseMessage FederationRuntime::build_sync_response_locked(const SyncRequestMessage& request) const {
   SyncResponseMessage response;
   response.current_generation = highest_generation(state_.accepted_bundles);
-  response.has_catalog = true;
+  // A coordinator that was never given a catalog has nothing to tell: an empty catalog would turn
+  // "not yet told" into "unsupported" at the site.
+  response.has_catalog = state_.has_catalog;
   response.catalog = catalog_;
   response.revocations = state_.revocations;
   response.grants = state_.grants;
-  std::size_t sent = 0;
-  for (const PolicyBundle& bundle : state_.accepted_bundles) {
-    if (!request.applied_global_generation.is_nil() &&
-        bundle.global_generation <= request.applied_global_generation) {
-      continue;
+  // Generations count per publisher and scope, so a smaller generation is not an older bundle and
+  // the applied generation alone cannot say what the site lacks. What it does say: the site holds a
+  // bundle of that generation, and with it everything published before the first such bundle. All
+  // that follows is offered, and what the site holds already it recognises by identity. A
+  // generation this journal does not know says nothing, so everything is offered.
+  std::size_t first = 0;
+  if (!request.applied_global_generation.is_nil()) {
+    for (std::size_t i = 0; i < state_.accepted_bundles.size(); ++i) {
+      if (state_.accepted_bundles[i].global_generation == request.applied_global_generation) {
+        first = i + 1;
+        break;
+      }
     }
+  }
+  std::size_t sent = 0;
+  for (std::size_t i = first; i < state_.accepted_bundles.size(); ++i) {
+    const PolicyBundle& bundle = state_.accepted_bundles[i];
     if (sent >= limits::kMaxReconnectSyncRules) {
       // The answer is marked incomplete rather than silently truncated, so the site can tell the
       // difference between "nothing new" and "more to come".
@@ -1155,6 +1528,22 @@ SyncResponseMessage FederationRuntime::build_sync_response_locked(const SyncRequ
 
 Status FederationRuntime::handle_session(net::Socket& socket, Timestamp now) {
   SequenceNumber reply_id{1};
+  // The reason the handshake was refused for, while it stands refused.
+  std::string refusal;
+  // Every answer names the request it answers. An answer that cannot be delivered means that the
+  // peer is gone, which ends the session like any other closed peer and is not an error.
+  const auto answer = [&](MessageType type, SequenceNumber request, JsonValue body) {
+    Envelope envelope = make_envelope(type, reply_id, std::move(body));
+    envelope.reply_to = request;
+    return socket.send_frame(encode_frame(envelope)).ok();
+  };
+  const auto refuse = [&](SequenceNumber request, const std::string& code, const std::string& detail) {
+    ErrorMessage error;
+    error.code = code;
+    error.detail = detail;
+    error.request_id = request;
+    return answer(MessageType::ErrorReport, request, error_to_json(error));
+  };
   while (!stopping_) {
     auto frame = socket.receive_frame(limits::kMaxWireMessageBytes);
     if (!frame.ok()) {
@@ -1163,35 +1552,38 @@ Status FederationRuntime::handle_session(net::Socket& socket, Timestamp now) {
     }
     auto envelope = decode_frame(*frame);
     if (!envelope.ok()) {
-      ErrorMessage error;
-      error.code = error_code_name(envelope.error.code);
-      error.detail = envelope.error.message;
-      const Status sent = socket.send_frame(encode_frame(
-          make_envelope(MessageType::ErrorReport, reply_id, error_to_json(error))));
-      if (!sent.ok()) return sent;
+      if (!refuse(SequenceNumber{}, error_code_name(envelope.error.code), envelope.error.message)) {
+        return Status::success();
+      }
+      continue;
+    }
+    const bool is_request = envelope->type == MessageType::SyncRequest ||
+                            envelope->type == MessageType::ReceiptReport ||
+                            envelope->type == MessageType::OverrideReport;
+    if (is_request && !refusal.empty()) {
+      // A refused handshake stays refused: nothing of this federation is handed to that peer, and
+      // nothing it reports is recorded here, until a handshake is accepted.
+      if (!refuse(envelope->id, refusal, "the handshake of this session was refused")) {
+        return Status::success();
+      }
       continue;
     }
     switch (envelope->type) {
       case MessageType::Hello: {
         auto hello = hello_from_json(envelope->body);
         if (!hello) {
-          ErrorMessage error;
-          error.code = error_code_name(hello.error.code);
-          error.detail = hello.error.message;
-          const Status sent = socket.send_frame(encode_frame(
-              make_envelope(MessageType::ErrorReport, reply_id, error_to_json(error))));
-          if (!sent.ok()) return sent;
+          refusal = error_code_name(hello.error.code);
+          if (!refuse(envelope->id, refusal, hello.error.message)) return Status::success();
           break;
         }
         if (hello->federation != config_.federation) {
-          ErrorMessage error;
-          error.code = "wrong-federation";
-          error.detail = "hello names a different federation";
-          const Status sent = socket.send_frame(encode_frame(
-              make_envelope(MessageType::ErrorReport, reply_id, error_to_json(error))));
-          if (!sent.ok()) return sent;
+          refusal = "wrong-federation";
+          if (!refuse(envelope->id, refusal, "hello names a different federation")) {
+            return Status::success();
+          }
           break;
         }
+        refusal.clear();
         WelcomeMessage welcome;
         {
           std::lock_guard<std::mutex> lock(mutex_);
@@ -1199,138 +1591,102 @@ Status FederationRuntime::handle_session(net::Socket& socket, Timestamp now) {
           welcome.authority_epoch = ledger_.epoch();
           welcome.global_generation = highest_generation(state_.accepted_bundles);
           welcome.session = reply_id;
-          welcome.has_catalog = true;
+          welcome.has_catalog = state_.has_catalog;
           welcome.catalog = catalog_;
         }
         // The handshake answers the handshake. Policy always travels in reply to an explicit sync
         // request, so a site never has to guess how many frames to expect.
-        const Status sent = socket.send_frame(encode_frame(
-            make_envelope(MessageType::Welcome, reply_id, welcome_to_json(welcome))));
-        if (!sent.ok()) return sent;
+        if (!answer(MessageType::Welcome, envelope->id, welcome_to_json(welcome))) return Status::success();
         break;
       }
       case MessageType::SyncRequest: {
         auto request = sync_request_from_json(envelope->body);
-        if (!request) return Status::failure(request.error);
+        if (!request) {
+          if (!refuse(envelope->id, error_code_name(request.error.code), request.error.message)) {
+            return Status::success();
+          }
+          break;
+        }
         SyncResponseMessage response;
         {
           std::lock_guard<std::mutex> lock(mutex_);
           response = build_sync_response_locked(*request);
         }
-        const Status sent = socket.send_frame(
-            encode_frame(make_envelope(MessageType::SyncResponse, reply_id, sync_response_to_json(response))));
-        if (!sent.ok()) return sent;
+        if (!socket.send_frame(encode_sync_answer(std::move(response), reply_id, envelope->id)).ok()) {
+          return Status::success();
+        }
         break;
       }
       case MessageType::ReceiptReport: {
         auto report = receipt_report_from_json(envelope->body);
-        if (!report) return Status::failure(report.error);
+        if (!report) {
+          if (!refuse(envelope->id, error_code_name(report.error.code), report.error.message)) {
+            return Status::success();
+          }
+          break;
+        }
+        // The site drops as many receipts from the front of its report as the answer counts, so
+        // the count ends at the first receipt that was not recorded. What follows it is recorded
+        // all the same and is recognised when it is reported again.
         std::size_t recorded = 0;
+        bool unbroken = true;
         {
           std::lock_guard<std::mutex> lock(mutex_);
           for (const Receipt& receipt : report->receipts) {
-            const Status validity = validate_receipt(receipt);
-            if (!validity.ok()) {
-              ++status_.rejected_receipts;
-              continue;
-            }
             bool present = false;
-            for (const Receipt& existing : state_.receipts) {
-              if (existing.id == receipt.id) {
-                present = true;
-                break;
-              }
-            }
-            if (present) {
-              // Already recorded: deduplication by receipt identity is what makes re-reporting
-              // after a partition safe.
-              ++recorded;
-              continue;
-            }
-            if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) {
-              ++status_.rejected_receipts;
-              continue;
-            }
-            Receipt stored = receipt;
-            stored.sequence = state_.next_receipt_sequence;
-            auto following = state_.next_receipt_sequence.next();
-            if (!following) return Status::failure(following.error);
-            const Status sealed = seal_receipt(stored);
-            if (!sealed.ok()) return sealed;
-            const std::string payload = encode_receipt_record(stored);
-            const Status appended = store_->append(StoreRecordKind::ReceiptAppended, payload, now);
-            if (!appended.ok()) return appended;
-            StoreRecord record;
-            record.kind = StoreRecordKind::ReceiptAppended;
-            record.writer_epoch = store_->epoch();
-            record.sequence = store_->last_sequence();
-            record.payload = payload;
-            record.payload_digest = Sha256::hash(payload);
-            bool applied = false;
-            const Status status = apply_record(state_, record, applied);
+            const Status status = record_receipt_locked(receipt, now, &present);
             if (!status.ok()) return status;
-            state_.next_receipt_sequence = *following;
-            ++recorded;
+            if (!present) unbroken = false;
+            if (unbroken) ++recorded;
           }
-          status_.collected_receipts = state_.receipts.size();
         }
         AckMessage ack;
         ack.request_id = SequenceNumber{recorded};
         ack.reason_code = "receipts-recorded";
         ack.detail = "receipts accepted and journaled";
         ack.accepted = true;
-        const Status sent = socket.send_frame(encode_frame(make_ack(reply_id, envelope->id, ack)));
-        if (!sent.ok()) return sent;
+        if (!socket.send_frame(encode_frame(make_ack(reply_id, envelope->id, ack))).ok()) {
+          return Status::success();
+        }
         break;
       }
       case MessageType::OverrideReport: {
         auto report = override_report_from_json(envelope->body);
-        if (!report) return Status::failure(report.error);
+        if (!report) {
+          if (!refuse(envelope->id, error_code_name(report.error.code), report.error.message)) {
+            return Status::success();
+          }
+          break;
+        }
+        Receipt receipt;
+        receipt.federation = report->override_record.federation;
+        receipt.member = report->override_record.member;
+        receipt.site = report->override_record.site;
+        receipt.bundle = report->override_record.target_bundle;
+        receipt.global_generation = report->override_record.target_bundle_generation;
+        receipt.local_generation = report->override_record.local_generation;
+        receipt.kind = ReceiptKind::Overridden;
+        receipt.reason_code = report->outcome_code.empty() ? "override-reported" : report->outcome_code;
+        receipt.detail = report->outcome_detail;
+        receipt.rule = report->override_record.target_rule;
+        receipt.rule_digest = report->override_record.target_rule_digest;
+        receipt.bundle_digest = report->override_record.target_bundle_digest;
+        receipt.override_id = report->override_record.id;
+        receipt.at = report->override_record.created_at;
+        bool present = false;
         {
           std::lock_guard<std::mutex> lock(mutex_);
-          if (state_.receipts.size() < limits::kMaxReceiptsPerSite) {
-            Receipt receipt;
-            receipt.federation = report->override_record.federation;
-            receipt.member = report->override_record.member;
-            receipt.site = report->override_record.site;
-            receipt.bundle = report->override_record.target_bundle;
-            receipt.global_generation = report->override_record.target_bundle_generation;
-            receipt.local_generation = report->override_record.local_generation;
-            receipt.kind = ReceiptKind::Overridden;
-            receipt.reason_code = report->outcome_code.empty() ? "override-reported" : report->outcome_code;
-            receipt.detail = report->outcome_detail;
-            receipt.rule = report->override_record.target_rule;
-            receipt.rule_digest = report->override_record.target_rule_digest;
-            receipt.bundle_digest = report->override_record.target_bundle_digest;
-            receipt.override_id = report->override_record.id;
-            receipt.at = report->override_record.created_at;
-            receipt.sequence = state_.next_receipt_sequence;
-            auto following = state_.next_receipt_sequence.next();
-            if (!following) return Status::failure(following.error);
-            const Status sealed = seal_receipt(receipt);
-            if (!sealed.ok()) return sealed;
-            const std::string payload = encode_receipt_record(receipt);
-            const Status appended = store_->append(StoreRecordKind::ReceiptAppended, payload, now);
-            if (!appended.ok()) return appended;
-            StoreRecord record;
-            record.kind = StoreRecordKind::ReceiptAppended;
-            record.writer_epoch = store_->epoch();
-            record.sequence = store_->last_sequence();
-            record.payload = payload;
-            record.payload_digest = Sha256::hash(payload);
-            bool applied = false;
-            const Status status = apply_record(state_, record, applied);
-            if (!status.ok()) return status;
-            state_.next_receipt_sequence = *following;
-            status_.collected_receipts = state_.receipts.size();
-          }
+          const Status status = record_receipt_locked(receipt, now, &present);
+          if (!status.ok()) return status;
         }
         AckMessage ack;
         ack.request_id = envelope->id;
-        ack.reason_code = "override-recorded";
-        ack.detail = "override report journaled";
-        const Status sent = socket.send_frame(encode_frame(make_ack(reply_id, envelope->id, ack)));
-        if (!sent.ok()) return sent;
+        ack.reason_code = present ? "override-recorded" : "override-not-recorded";
+        ack.detail = present ? "override report journaled" : "override report refused, nothing was journaled";
+        ack.accepted = present;
+        if (!socket.send_frame(encode_frame(make_ack(reply_id, envelope->id, ack))).ok()) {
+          return Status::success();
+        }
         break;
       }
       case MessageType::Shutdown: {
@@ -1346,6 +1702,42 @@ Status FederationRuntime::handle_session(net::Socket& socket, Timestamp now) {
       }
     }
   }
+  return Status::success();
+}
+
+// Records one reported receipt. `present` says whether the journal holds it afterwards; a receipt
+// that is refused is counted and leaves nothing behind. Only a failed append is a failure.
+Status FederationRuntime::record_receipt_locked(const Receipt& receipt, Timestamp now, bool* present) {
+  *present = false;
+  // Receipt identities are derived from the decision itself. One that is not would be a second,
+  // contradictory receipt for a decision, or would pass for another one that is recorded already.
+  Receipt stored = receipt;
+  const ReceiptId derived = derive_receipt_id(receipt);
+  if (stored.id.is_nil()) stored.id = derived;
+  if (!validate_receipt(stored).ok() || stored.federation != config_.federation || stored.id != derived) {
+    ++status_.rejected_receipts;
+    return Status::success();
+  }
+  for (const Receipt& existing : state_.receipts) {
+    if (existing.id == stored.id) {
+      // Already recorded: deduplication by receipt identity is what makes re-reporting after a
+      // partition safe.
+      *present = true;
+      return Status::success();
+    }
+  }
+  if (state_.receipts.size() >= limits::kMaxReceiptsPerSite) {
+    ++status_.rejected_receipts;
+    return Status::success();
+  }
+  stored.sequence = state_.next_receipt_sequence;
+  const Status sealed = seal_receipt(stored);
+  if (!sealed.ok()) return sealed;
+  const Status appended = append_record_locked(StoreRecordKind::ReceiptAppended,
+                                               encode_receipt_record(stored), now);
+  if (!appended.ok()) return appended;
+  status_.collected_receipts = state_.receipts.size();
+  *present = true;
   return Status::success();
 }
 
@@ -1384,12 +1776,13 @@ void FederationRuntime::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
     status_.stopping = true;
+    status_.listening = false;
   }
+  std::lock_guard<std::mutex> lock(session_mutex_);
   // Closing the listener is what unblocks a pending accept; no clock or watchdog is involved.
   if (listener_ != nullptr) listener_->close();
   // A session in progress is ended the same way: its read may be waiting on a peer that stays
   // connected and silent, and serve_once() would not return until that peer spoke or left.
-  std::lock_guard<std::mutex> lock(session_mutex_);
   if (active_session_ != nullptr) (void)active_session_->shutdown_both();
 }
 
@@ -1399,7 +1792,6 @@ Status FederationRuntime::shutdown() {
     const Status status = store_->close();
     if (!status.ok()) return status;
   }
-  status_.listening = false;
   return Status::success();
 }
 

@@ -15,10 +15,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 using namespace gpf;
@@ -46,11 +49,13 @@ Measurement measure(const std::string& name, const std::string& label, std::size
   std::vector<double> samples;
   samples.reserve(iterations);
   // Warm-up is untimed so the first allocation and page faults do not distort the sample set.
-  operation();
+  // Every operation reports whether it did its work: the time of a refusal is not a measurement.
+  if (!operation()) throw std::runtime_error(name + " failed");
   for (std::size_t i = 0; i < iterations; ++i) {
     const Clock::time_point start = Clock::now();
-    operation();
+    const bool done = operation();
     const Clock::time_point end = Clock::now();
+    if (!done) throw std::runtime_error(name + " failed");
     samples.push_back(std::chrono::duration<double, std::micro>(end - start).count());
   }
   std::sort(samples.begin(), samples.end());
@@ -59,8 +64,11 @@ Measurement measure(const std::string& name, const std::string& label, std::size
   result.label = label;
   result.iterations = iterations;
   result.min_us = samples.front();
-  result.median_us = samples[samples.size() / 2];
-  result.p95_us = samples[static_cast<std::size_t>(static_cast<double>(samples.size()) * 0.95)];
+  // Nearest rank: of 20 samples the 95th percentile is the 19th, not the largest one.
+  const std::size_t middle = samples.size() / 2;
+  result.median_us =
+      samples.size() % 2 == 1 ? samples[middle] : (samples[middle - 1] + samples[middle]) / 2.0;
+  result.p95_us = samples[(samples.size() * 95 + 99) / 100 - 1];
   double total = 0.0;
   for (double sample : samples) total += sample;
   result.mean_us = total / static_cast<double>(samples.size());
@@ -136,15 +144,45 @@ std::vector<PolicyBundle> synthetic_bundles(IdGenerator& ids, FederationId feder
   return bundles;
 }
 
-}  // namespace
+// The scale multiplies publishers, bundles and rules, and a bundle holds a bounded number of rules.
+constexpr std::size_t kMaxScale = limits::kMaxRulesPerBundle / 64;
 
-int main(int argc, char** argv) {
+bool parse_scale(const std::string& argument, std::size_t& scale) {
+  const std::string prefix = "--scale=";
+  if (argument.rfind(prefix, 0) != 0 || argument.size() == prefix.size()) return false;
+  std::size_t value = 0;
+  for (const char c : argument.substr(prefix.size())) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10 + static_cast<std::size_t>(c - '0');
+    if (value > kMaxScale) return false;
+  }
+  scale = value;
+  return value != 0;
+}
+
+// The store of the durable benchmarks, removed however the run ends.
+struct TemporaryDirectory {
+  std::filesystem::path path;
+  explicit TemporaryDirectory(std::filesystem::path directory) : path(std::move(directory)) {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+  ~TemporaryDirectory() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+  TemporaryDirectory(const TemporaryDirectory&) = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+};
+
+int run(int argc, char** argv) {
   std::size_t scale = 1;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    if (argument.rfind("--scale=", 0) == 0) {
-      scale = static_cast<std::size_t>(std::strtoull(argument.c_str() + 8, nullptr, 10));
-      if (scale == 0) scale = 1;
+    if (i > 1 || !parse_scale(argument, scale)) {
+      std::fprintf(stderr, "gpf_benchmarks: cannot use '%s'; usage: gpf_benchmarks [--scale=N], N from 1 to %zu\n",
+                   argument.c_str(), kMaxScale);
+      return 1;
     }
   }
 
@@ -176,12 +214,12 @@ int main(int argc, char** argv) {
     PolicyBundle target = bundles.front();
     report(measure("bundle.seal", "REAL", 200, [&] {
       PolicyBundle copy = target;
-      (void)seal_bundle(copy);
+      return seal_bundle(copy).ok();
     }, "canonical encoding and SHA-256 over " + std::to_string(rules_each) + " rules"));
   }
   {
     const PolicyBundle& target = bundles.front();
-    report(measure("bundle.verify", "REAL", 200, [&] { (void)verify_bundle(target); },
+    report(measure("bundle.verify", "REAL", 200, [&] { return verify_bundle(target).ok(); },
                    "integrity and compatibility digest verification"));
   }
 
@@ -206,12 +244,12 @@ int main(int argc, char** argv) {
         compiled->conflicts.size());
     std::fflush(stdout);
     report(measure("effective.compile", "REAL", 50,
-                   [&] { (void)compile_effective_policy(input); },
+                   [&] { return compile_effective_policy(input).ok(); },
                    "full compile of the synthetic set for one site, verifying every bundle"));
     EffectivePolicyInput trusted = input;
     trusted.verify_bundle_integrity = false;
     report(measure("effective.compile_preverified", "REAL", 50,
-                   [&] { (void)compile_effective_policy(trusted); },
+                   [&] { return compile_effective_policy(trusted).ok(); },
                    "same compile with bundles already verified at acceptance"));
   }
   {
@@ -227,7 +265,7 @@ int main(int argc, char** argv) {
     input.partitioned = true;
     input.last_contact_at = Timestamp{now.ms - 1000};
     report(measure("effective.compile_partitioned", "REAL", 25,
-                   [&] { (void)compile_effective_policy(input); },
+                   [&] { return compile_effective_policy(input).ok(); },
                    "compile while the federation is unreachable"));
   }
 
@@ -235,10 +273,13 @@ int main(int argc, char** argv) {
   {
     const std::string dumped = bundle_to_json(bundles.front()).dump(true);
     report(measure("bundle.json.encode", "REAL", 500,
-                   [&] { (void)bundle_to_json(bundles.front()).dump(true); },
+                   [&] { return !bundle_to_json(bundles.front()).dump(true).empty(); },
                    "canonical JSON of one bundle (" + std::to_string(dumped.size()) + " bytes)"));
     report(measure("bundle.json.decode", "REAL", 500,
-                   [&] { (void)bundle_from_json(*JsonValue::parse(dumped)); },
+                   [&] {
+                     const auto parsed = JsonValue::parse(dumped);
+                     return parsed.ok() && bundle_from_json(*parsed).ok();
+                   },
                    "parse and validate one bundle document"));
   }
 
@@ -248,14 +289,22 @@ int main(int argc, char** argv) {
     response.bundles = bundles;
     Envelope envelope = make_envelope(MessageType::SyncResponse, SequenceNumber{1},
                                       sync_response_to_json(response));
-    const std::string frame = encode_frame(envelope);
-    report(measure("protocol.encode", "REAL", 200, [&] { (void)encode_frame(envelope); },
-                   "frame of " + std::to_string(frame.size()) + " bytes"));
-    report(measure("protocol.decode", "REAL", 200, [&] { (void)decode_frame(frame); },
+    std::string frame = encode_frame(envelope);
+    // A larger scale produces more policy than one frame may carry. What is measured is a frame a
+    // peer accepts, so bundles are left out until it is one.
+    while (response.bundles.size() > 1 && !decode_frame(frame).ok()) {
+      response.bundles.resize(response.bundles.size() / 2);
+      envelope = make_envelope(MessageType::SyncResponse, SequenceNumber{1}, sync_response_to_json(response));
+      frame = encode_frame(envelope);
+    }
+    report(measure("protocol.encode", "REAL", 200, [&] { return encode_frame(envelope).size() == frame.size(); },
+                   "frame of " + std::to_string(frame.size()) + " bytes with " +
+                       std::to_string(response.bundles.size()) + " bundles"));
+    report(measure("protocol.decode", "REAL", 200, [&] { return decode_frame(frame).ok(); },
                    "decode and validate the same frame"));
     report(measure("protocol.roundtrip", "REAL", 200, [&] {
                      auto decoded = decode_frame(frame);
-                     if (decoded) (void)sync_response_from_json(decoded->body);
+                     return decoded.ok() && sync_response_from_json(decoded->body).ok();
                    },
                    "frame decode plus message body validation"));
   }
@@ -264,8 +313,7 @@ int main(int argc, char** argv) {
   {
     const std::filesystem::path directory =
         std::filesystem::temp_directory_path() / ("gpf-bench-store-" + std::to_string(now.ms));
-    std::error_code error;
-    std::filesystem::remove_all(directory, error);
+    const TemporaryDirectory cleanup(directory);
     StoreOpenOptions options;
     options.directory = directory;
     options.identity.federation = federation;
@@ -278,12 +326,11 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::size_t appends = 200;
-    std::size_t written = 0;
-    report(measure("store.append", "DURABLE", appends, [&] {
-             const Status status = store->append(StoreRecordKind::SiteDescriptor,
-                                                 "{\"benchmark\":\"record\"}", now);
-             if (status.ok()) ++written;
-           },
+    // A descriptor of this store, which is a record a replay accepts.
+    const std::string descriptor =
+        JsonValue::object({{"store_id", JsonValue::text(store->identity().id.to_string())}}).dump(true);
+    report(measure("store.append", "DURABLE", appends,
+                   [&] { return store->append(StoreRecordKind::SiteDescriptor, descriptor, now).ok(); },
                    "one record per iteration, flushed to stable storage before returning"));
     store->close();
     auto reopened = DurableStore::open(options);
@@ -291,18 +338,34 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "store reopen failed: %s\n", reopened.error.to_string().c_str());
       return 1;
     }
-    report(measure("store.replay", "REAL", 20, [&] { (void)reopened->records(); },
-                   "replay of " + std::to_string(reopened->records().size()) + " records"));
+    const std::vector<StoreRecord> records = reopened->records();
+    report(measure("store.replay", "REAL", 20,
+                   [&] { return replay_records(reopened->identity(), records).ok(); },
+                   "replay of " + std::to_string(records.size()) + " records into site state"));
     report(measure("store.open_recovery", "REAL", 20,
                    [&] {
                      auto again = DurableStore::open(options);
-                     if (again.ok()) (void)again->close();
+                     return again.ok() && again->close().ok();
                    },
                    "full open, recovery classification and epoch fencing"));
     reopened->close();
-    std::filesystem::remove_all(directory, error);
   }
 
   std::printf("{\"benchmark\":\"complete\",\"evidence\":\"REAL\",\"scale\":%zu}\n", scale);
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "gpf_benchmarks: cannot write the results to standard output\n");
+    return 1;
+  }
   return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "gpf_benchmarks: %s\n", error.what());
+    return 1;
+  }
 }
