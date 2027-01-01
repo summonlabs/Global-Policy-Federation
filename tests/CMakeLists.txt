@@ -50,10 +50,12 @@ add_test(
           "-DGPF_CONFIG=$<CONFIG>"
           -P "${CMAKE_SOURCE_DIR}/cmake/ValidatePackage.cmake")
 # The end-to-end suite drives the built executables as real, independent OS processes.
-gpf_add_test(test_multiprocess
-  "$<TARGET_FILE:gpfctl>"
-  "$<TARGET_FILE:gpf-federation>"
-  "$<TARGET_FILE:gpf-site>")
+if(TARGET gpfctl)
+  gpf_add_test(test_multiprocess
+    "$<TARGET_FILE:gpfctl>"
+    "$<TARGET_FILE:gpf-federation>"
+    "$<TARGET_FILE:gpf-site>")
+endif()
 
 # The contract suites: one program per subject.
 file(GLOB GPF_CONTRACT_SUITES CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

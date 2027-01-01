@@ -74,9 +74,12 @@ std::error_code windows_error(DWORD code) {
   return std::error_code(static_cast<int>(code), std::system_category());
 }
 
-// How often a file is asked for again that another program holds for a moment, one millisecond or
-// more apart: a scanner, a backup, an inspection of the store.
-constexpr int kHeldFileAttempts = 200;
+// How often a file is asked for again that another program holds for a moment: a scanner, a backup,
+// an inspection of the store. The pauses grow, because a scanner looks at the file again after every
+// attempt: asked every millisecond, it never lets go.
+constexpr int kHeldFileAttempts = 60;
+
+void pause_before_attempt(int attempt) { Sleep(attempt < 7 ? 1u << (attempt - 1) : 64u); }
 
 bool held_by_another(DWORD code) {
   return code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
@@ -95,11 +98,13 @@ std::FILE* open_file(const std::filesystem::path& path, const char* mode, std::e
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle != INVALID_HANDLE_VALUE) break;
     const DWORD code = GetLastError();
-    if (!held_by_another(code) || attempt == kHeldFileAttempts) {
+    // While a file is replaced its name can be gone for an instant, so a missing one is looked for again.
+    const bool again = held_by_another(code) || (reads && code == ERROR_FILE_NOT_FOUND && attempt < 3);
+    if (!again || attempt == kHeldFileAttempts) {
       *error = windows_error(code);
       return nullptr;
     }
-    Sleep(1);
+    pause_before_attempt(attempt);
   }
   const int flags = _O_BINARY | (reads ? _O_RDONLY : _O_WRONLY) | (appends ? _O_APPEND : 0);
   const int descriptor = _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), flags);
@@ -152,14 +157,24 @@ DWORD rename_over(const std::filesystem::path& from, const std::wstring& target)
 
 DWORD replace_file(const std::filesystem::path& temporary, const std::filesystem::path& destination) {
   std::error_code absolute_error;
-  const std::filesystem::path target = std::filesystem::absolute(destination, absolute_error);
+  std::filesystem::path target = std::filesystem::absolute(destination, absolute_error);
+  const std::wstring name = target.make_preferred().wstring();
   for (int attempt = 1; !absolute_error; ++attempt) {
-    const DWORD code = rename_over(temporary, std::filesystem::path(target).make_preferred().wstring());
-    if (code == ERROR_SUCCESS) return code;
-    if ((!held_by_another(code) && code != ERROR_ACCESS_DENIED) || attempt == kHeldFileAttempts) break;
-    Sleep(1);
+    const DWORD code = rename_over(temporary, name);
+    if (code == ERROR_INVALID_PARAMETER || code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED) break;
+    if (code == ERROR_SUCCESS || (!held_by_another(code) && code != ERROR_ACCESS_DENIED) ||
+        attempt == kHeldFileAttempts) {
+      return code;
+    }
+    // A file filter of the system may keep the old file although no program has it open, and lets go
+    // of it when somebody opens it.
+    const HANDLE old = CreateFileW(name.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (old != INVALID_HANDLE_VALUE) CloseHandle(old);
+    pause_before_attempt(attempt);
   }
-  // A volume that does not know that request still knows this one.
+  // A volume that does not know that request still knows this one. It is the second choice: for a
+  // moment a reader finds neither the old file nor the new one.
   if (MoveFileExW(temporary.c_str(), destination.c_str(),
                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
     return GetLastError();

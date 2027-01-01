@@ -12,7 +12,7 @@ using namespace program_kit;
 
 namespace {
 
-std::set<std::string> benchmark_stores() {
+[[maybe_unused]] std::set<std::string> benchmark_stores() {
   std::set<std::string> names;
   std::error_code error;
   for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), error)) {
@@ -36,6 +36,9 @@ GPF_TEST(benchmark, a_scale_that_is_no_number_is_refused) {
   }
 }
 
+// Only where the benchmark is compiled for speed: without optimisation, or under a sanitizer, it runs
+// for minutes and its numbers say nothing.
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__)
 GPF_TEST(benchmark, every_line_measures_what_it_names) {
   TempDirectory directory("benchmark");
   const std::set<std::string> before = benchmark_stores();
@@ -57,3 +60,4 @@ GPF_TEST(benchmark, every_line_measures_what_it_names) {
   CHECK(std::strtod(ended.out.c_str() + mean + 10, nullptr) > 20.1);
   for (const std::string& name : benchmark_stores()) CHECK(before.count(name) != 0);
 }
+#endif
